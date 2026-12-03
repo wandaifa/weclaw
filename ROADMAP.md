@@ -2,9 +2,11 @@
 
 ## 当前阶段
 
-本地定制微信桥接运行中；2026-10-07 新增 owner Codex 模型管理，配套后台在相邻 wx-clawbot 项目，完整功能历史见其 ROADMAP.md。版本 1.2.4，运行产物 bin/weclaw。日常 Agent 与终端回复共用微信 Markdown 排版，owner 的 Mac 微信已验收标题编号、独立粗斜体、三列报价表和图片气泡。
+本地定制微信桥接运行中；2026-10-07 新增 owner Codex 模型管理，配套后台在相邻 wx-clawbot 项目，完整功能历史见其 ROADMAP.md。版本 1.2.5，运行产物 bin/weclaw，默认 Agent 已切为 codex，Claude CLI 会话支持带策略指纹校验的跨重启持久化。日常 Agent 与终端回复共用微信 Markdown 排版，owner 的 Mac 微信已验收标题编号、独立粗斜体、三列报价表和图片气泡。
 
 ## 已完成
+
+- Claude CLI 会话跨重启持久化（1.2.5）。`CLIAgent` 通过可配置的 `SessionsPath`（启动入口传入 `~/.weclaw/sessions.json`）原子落盘会话映射，附带权限/人设策略指纹（策略变动自动丢弃旧会话不破隔离），并在 `--resume` 命中失效会话时自动清理并新开会话重试；本机运行配置默认 Agent 已切换为 `codex`。
 
 - 微信 Markdown 报价表、粗斜体、标题和图片展示（1.2.4）。普通 Agent 与终端回复保留表格原有行序，单元格内的转义竖线换为全角，子标题自动编号且保留作者已有编号。正文保留网络图片链接，普通 Agent 回复另发图片。Mac 微信实收「试香纸｜单张」「50」「0.20」三列，嵌套样例无残留星号。
 
@@ -28,6 +30,8 @@
 - messaging 全量测试的 TestProjectProgressReplyRecognizesFixedShortQuestions 使用过期项目快照，本次未改该无关测试。
 
 ## 最近验证
+
+- 2026-12-03：1.2.5 完成 Claude CLI 会话跨重启持久化（5 项单元测试覆盖跨重启恢复、ResetSession 清理、人设/权限变更丢弃旧会话、失效 session 自动重试、多 agent 共存与损坏文件保护），`go test -race ./agent/... ./cmd/... ./config/...` 全通过。本机 `~/.weclaw/config.json` 的 `default_agent` 已改为 `codex`；补建 `/opt/homebrew/bin/weclaw` 软链接后 `make deploy` 一次通过，独立复验 `weclaw --version` 为 `1.2.5`，bridge 运行（PID 37983），日志确认 `default: codex`（codex app-server PID 42902 就绪）且 18011 监听正常。本次未主动发送微信测试消息，真实微信 `/claude` 重启续聊效果留待实际使用验收。
 
 - 2026-11-25 22:48，项目发送函数向原 owner 测试会话发送「微信排版复测」及一张图片。Mac 微信显示「1. 商品检查」「2. 报价明细」，英文 Italic 加粗倾斜、无星号。表格最后一行三列完整，图片链接下方显示独立 GitHub 标志缩略图。定向测试覆盖默认 Agent 和终端两条发送路径，全量 Go 测试及排版定向 race 均通过。经 `make deploy` 补拉，独立复验版本 1.2.4、bridge 运行、18011 健康检查与 18022 页面正常。本次收件端验收为 Mac 微信。
 

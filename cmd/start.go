@@ -755,6 +755,7 @@ func createAgentByName(ctx context.Context, cfg *config.Config, name string) age
 			Env:          agCfg.Env,
 			Model:        agCfg.Model,
 			SystemPrompt: agCfg.SystemPrompt,
+			SessionsPath: filepath.Join(weclawDir(), "sessions.json"),
 		})
 		log.Printf("[agent] created CLI agent: %s (command=%s, type=%s, model=%s)", name, agCfg.Command, agCfg.Type, agCfg.Model)
 		return ag

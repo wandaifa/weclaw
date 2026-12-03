@@ -24,8 +24,9 @@ type CLIAgent struct {
 	model        string
 	systemPrompt string
 	mu           sync.Mutex
-	sessions     map[string]string          // conversationID -> session ID for multi-turn
-	personas     map[string]PersonaOverride // conversationID -> persona override (claude only)
+	sessions     map[string]persistedCLISession // conversationID -> session ID + policy hash for multi-turn
+	sessionsPath string                         // optional path for persisting sessions across restarts
+	personas     map[string]PersonaOverride     // conversationID -> persona override (claude only)
 }
 
 // var _ PersonaAwareAgent = (*CLIAgent)(nil) guards against a future change to
@@ -51,6 +52,7 @@ type CLIAgentConfig struct {
 	Env          map[string]string // extra environment variables
 	Model        string
 	SystemPrompt string
+	SessionsPath string // optional JSON path for persisting CLI sessions across restarts
 }
 
 // NewCLIAgent creates a new CLI agent.
@@ -59,7 +61,7 @@ func NewCLIAgent(cfg CLIAgentConfig) *CLIAgent {
 	if cwd == "" {
 		cwd = defaultWorkspace()
 	}
-	return &CLIAgent{
+	a := &CLIAgent{
 		name:         cfg.Name,
 		command:      cfg.Command,
 		args:         cfg.Args,
@@ -67,9 +69,12 @@ func NewCLIAgent(cfg CLIAgentConfig) *CLIAgent {
 		env:          cfg.Env,
 		model:        cfg.Model,
 		systemPrompt: cfg.SystemPrompt,
-		sessions:     make(map[string]string),
+		sessions:     make(map[string]persistedCLISession),
+		sessionsPath: cfg.SessionsPath,
 		personas:     make(map[string]PersonaOverride),
 	}
+	a.loadSessions()
+	return a
 }
 
 // streamEvent represents a single event from claude's stream-json output.
@@ -108,6 +113,7 @@ func (a *CLIAgent) Info() AgentInfo {
 func (a *CLIAgent) ResetSession(_ context.Context, conversationID string) (string, error) {
 	a.mu.Lock()
 	delete(a.sessions, conversationID)
+	a.saveSessions()
 	a.mu.Unlock()
 	log.Printf("[cli] session reset (command=%s, conversation=%s)", a.command, conversationID)
 	return "", nil
@@ -152,13 +158,40 @@ func (a *CLIAgent) Chat(ctx context.Context, conversationID string, message stri
 	}
 }
 
+// prepareClaudeTurn snapshots the current model, persona override, and reusable
+// session ID for conversationID. If a cached session exists under a different
+// isolation/persona policy, it is discarded so a permission or persona change
+// can never resume a prior conversation context.
+func (a *CLIAgent) prepareClaudeTurn(conversationID string) (override PersonaOverride, model, policyHash, sessionID string, hasSession bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	override = a.personas[conversationID]
+	model = a.model
+	policyHash = claudePolicyHash(a.systemPrompt, a.args, override)
+	entry, ok := a.sessions[conversationID]
+	if !ok || entry.SessionID == "" {
+		return override, model, policyHash, "", false
+	}
+	if entry.PolicyHash != policyHash {
+		delete(a.sessions, conversationID)
+		a.saveSessions()
+		log.Printf("[cli] policy changed, discarding cached session (command=%s, session=%s, conversation=%s)", a.command, entry.SessionID, conversationID)
+		return override, model, policyHash, "", false
+	}
+	return override, model, policyHash, entry.SessionID, true
+}
+
+func (a *CLIAgent) clearSession(conversationID string) {
+	a.mu.Lock()
+	delete(a.sessions, conversationID)
+	a.saveSessions()
+	a.mu.Unlock()
+}
+
 // chatClaude uses claude -p with stream-json to get structured output and session persistence.
 func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, message string) (string, error) {
-	a.mu.Lock()
-	override := a.personas[conversationID]
-	sessionID, hasSession := a.sessions[conversationID]
-	model := a.model
-	a.mu.Unlock()
+	override, model, policyHash, sessionID, hasSession := a.prepareClaudeTurn(conversationID)
 
 	args := buildClaudeArgs(message, model, a.systemPrompt, a.args, override, sessionID, hasSession)
 
@@ -168,7 +201,14 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 		log.Printf("[cli] starting new conversation (command=%s, conversation=%s)", a.command, conversationID)
 	}
 
-	return a.runClaudeStreamJSON(ctx, conversationID, args, "")
+	reply, err := a.runClaudeStreamJSON(ctx, conversationID, policyHash, args, "")
+	if err != nil && hasSession && isMissingSessionError(err) {
+		log.Printf("[cli] cached session %s not found, retrying with fresh conversation (conversation=%s): %v", sessionID, conversationID, err)
+		a.clearSession(conversationID)
+		freshArgs := buildClaudeArgs(message, model, a.systemPrompt, a.args, override, "", false)
+		return a.runClaudeStreamJSON(ctx, conversationID, policyHash, freshArgs, "")
+	}
+	return reply, err
 }
 
 // ChatWithImage sends an image (plus accompanying text) to claude. Unlike
@@ -187,11 +227,7 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 // owner's real CLAUDE.md — exactly the class of incident this project's
 // isolation work exists to prevent.
 func (a *CLIAgent) ChatWithImage(ctx context.Context, conversationID string, message string, image *ImageInput) (string, error) {
-	a.mu.Lock()
-	override := a.personas[conversationID]
-	sessionID, hasSession := a.sessions[conversationID]
-	model := a.model
-	a.mu.Unlock()
+	override, model, policyHash, sessionID, hasSession := a.prepareClaudeTurn(conversationID)
 
 	args := buildClaudeImageArgs(model, a.systemPrompt, a.args, override, sessionID, hasSession)
 	stdinPayload, err := buildClaudeImageStdin(message, image)
@@ -205,7 +241,14 @@ func (a *CLIAgent) ChatWithImage(ctx context.Context, conversationID string, mes
 		log.Printf("[cli] starting new conversation for image turn (command=%s, conversation=%s)", a.command, conversationID)
 	}
 
-	return a.runClaudeStreamJSON(ctx, conversationID, args, stdinPayload)
+	reply, err := a.runClaudeStreamJSON(ctx, conversationID, policyHash, args, stdinPayload)
+	if err != nil && hasSession && isMissingSessionError(err) {
+		log.Printf("[cli] cached session %s not found for image turn, retrying with fresh conversation (conversation=%s): %v", sessionID, conversationID, err)
+		a.clearSession(conversationID)
+		freshArgs := buildClaudeImageArgs(model, a.systemPrompt, a.args, override, "", false)
+		return a.runClaudeStreamJSON(ctx, conversationID, policyHash, freshArgs, stdinPayload)
+	}
+	return reply, err
 }
 
 // runClaudeStreamJSON spawns the claude CLI with args, optionally piping
@@ -213,7 +256,7 @@ func (a *CLIAgent) ChatWithImage(ctx context.Context, conversationID string, mes
 // empty for chatClaude's positional -p message mode), parses the streamed
 // stream-json output into a final result, and saves any new session ID for
 // conversationID.
-func (a *CLIAgent) runClaudeStreamJSON(ctx context.Context, conversationID string, args []string, stdinPayload string) (string, error) {
+func (a *CLIAgent) runClaudeStreamJSON(ctx context.Context, conversationID, policyHash string, args []string, stdinPayload string) (string, error) {
 	cmd := exec.CommandContext(ctx, a.command, args...)
 	if a.cwd != "" {
 		cmd.Dir = a.cwd
@@ -318,7 +361,11 @@ func (a *CLIAgent) runClaudeStreamJSON(ctx context.Context, conversationID strin
 	// Save session ID for multi-turn conversation
 	if newSessionID != "" {
 		a.mu.Lock()
-		a.sessions[conversationID] = newSessionID
+		a.sessions[conversationID] = persistedCLISession{
+			SessionID:  newSessionID,
+			PolicyHash: policyHash,
+		}
+		a.saveSessions()
 		a.mu.Unlock()
 		log.Printf("[cli] saved session (session=%s, conversation=%s)", newSessionID, conversationID)
 	}
