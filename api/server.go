@@ -1220,31 +1220,92 @@ var indexTemplate = template.Must(template.New("index").Funcs(template.FuncMap{"
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WeClaw API</title>
 <style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111b21;color:#e9edef;font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}.card{width:min(680px,calc(100vw - 32px));background:#202c33;border:1px solid #2a3942;border-radius:8px;padding:24px;box-shadow:0 18px 48px #0006}.top{display:flex;align-items:center;gap:10px;margin-bottom:18px}.dot{width:10px;height:10px;border-radius:50%;background:#00a884;box-shadow:0 0 0 4px #00a88422}h1{font-size:22px;line-height:1.2;margin:0}.muted{color:#8696a0}.status{display:inline-flex;align-items:center;gap:8px;margin:8px 0 20px;padding:7px 11px;border-radius:999px;background:#12372f;color:#8df4cf;font-weight:600}.warn{background:#3a2d16;color:#ffd98b}.grid{display:grid;grid-template-columns:130px 1fr;gap:8px 14px;margin:18px 0}.key{color:#8696a0}.value{word-break:break-all}code{font-family:"SFMono-Regular",Consolas,monospace;background:#111b21;border:1px solid #2a3942;border-radius:5px;padding:2px 6px}.endpoints{display:grid;gap:10px;margin-top:18px}.endpoint,.account{padding:12px;border-radius:6px;background:#111b21;border:1px solid #2a3942}.method{display:inline-block;min-width:46px;margin-right:8px;color:#00a884;font-weight:700}.accounts{display:grid;gap:8px;margin-top:18px}.account{display:grid;gap:3px}.account b{word-break:break-all}.account span{color:#8696a0;font-size:13px;word-break:break-all}.account em{font-style:normal;color:#8df4cf}.account em.expired{color:#ffd98b}.hint{margin-top:18px;color:#8696a0;font-size:13px}
+:root{--bg:#0b0d10;--surface:#13171e;--subtle:#0f1319;--border:rgba(255,255,255,.08);--border-strong:rgba(255,255,255,.15);--fg:#eceff4;--secondary:#a2adbc;--muted:#788496;--ok:#10b981;--warn:#f59e0b;--bad:#ef4444}
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;display:grid;place-items:center;padding:24px 16px;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+.shell{width:min(680px,100%);background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.head{padding:20px 24px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:11px}
+.mark{width:28px;height:28px;border-radius:6px;background:var(--ok);color:#04130d;display:grid;place-items:center;font-weight:700;font-size:14px}
+h1{font-size:18px;line-height:1.25;font-weight:650;letter-spacing:-.02em}
+.state{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:500;color:var(--ok)}
+.state.warn{color:var(--warn)}
+.dot{width:8px;height:8px;border-radius:50%;background:currentColor;flex:0 0 8px}
+.section{padding:18px 24px;border-bottom:1px solid var(--border)}
+.section:last-child{border-bottom:0}
+.section-title{font-size:13px;font-weight:600;color:var(--secondary);margin-bottom:12px}
+.kv{display:grid;grid-template-columns:120px minmax(0,1fr);gap:10px 14px;align-items:center}
+.k{font-size:13px;color:var(--muted)}
+.v{font-size:14px;word-break:break-all}
+code{font:13px/1.45 "SFMono-Regular",ui-monospace,Menlo,Consolas,monospace;background:var(--subtle);border:1px solid var(--border);border-radius:5px;padding:2px 7px;color:#d6e0ea}
+a{color:#4ade80;text-decoration:none}
+a:hover{text-decoration:underline;text-underline-offset:3px}
+.list{display:flex;flex-direction:column}
+.row{padding:12px 0;border-bottom:1px solid var(--border);display:flex;align-items:flex-start;justify-content:space-between;gap:14px}
+.row:first-child{padding-top:0}
+.row:last-child{padding-bottom:0;border-bottom:0}
+.method{display:inline-block;min-width:44px;margin-right:8px;color:var(--ok);font:700 13px/1 "SFMono-Regular",ui-monospace,monospace}
+.desc{margin-top:4px;font-size:13px;color:var(--muted)}
+.acc-id{font:600 13px/1.45 "SFMono-Regular",ui-monospace,monospace;word-break:break-all}
+.acc-user{margin-top:3px;font:13px/1.4 "SFMono-Regular",ui-monospace,monospace;color:var(--muted);word-break:break-all}
+.acc-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-size:13px;font-weight:500;color:var(--muted)}
+.acc-status.active{color:var(--ok)}
+.acc-status.expired{color:var(--bad)}
+.acc-status.starting{color:var(--warn)}
+.foot{padding:14px 24px;background:var(--subtle);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
+.foot-link{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:6px;border:1px solid var(--border-strong);background:var(--surface);color:var(--fg);font-weight:500}
+.foot-link:hover{text-decoration:none;border-color:var(--ok);color:#4ade80}
+@media(max-width:560px){.kv{grid-template-columns:1fr;gap:4px}.row{flex-direction:column;gap:6px}}
 </style>
 </head>
 <body>
-<main class="card">
-  <div class="top"><span class="dot"></span><h1>WeClaw API 服务</h1></div>
-  {{if .HasAccounts}}
-  <div class="status">服务已启动，微信账号已加载</div>
-  {{else}}
-  <div class="status warn">服务已启动，但还没有可用微信账号</div>
-  {{end}}
-  <div class="grid">
-    <div class="key">监听地址</div><div class="value"><code>{{.Addr}}</code></div>
-    <div class="key">微信账号数</div><div class="value">{{.AccountCount}}</div>
-    <div class="key">健康检查</div><div class="value"><a style="color:#8df4cf" href="/health">/health</a></div>
-  </div>
-  <div class="endpoints">
-    <div class="endpoint"><span class="method">GET</span><code>/health</code><div class="muted">返回 ok，表示 API 服务在线。</div></div>
-    <div class="endpoint"><span class="method">POST</span><code>/api/send</code><div class="muted">发送微信文字、图片、视频或文件消息；多账号时请求体必须提供 bot_id。</div></div>
-  </div>
-  <section class="accounts">
-    <div class="muted">已加载微信账号</div>
-    {{range .Accounts}}<div class="account"><b>{{.BotID}}</b><span>扫码者：{{.ILinkUserID}}</span><em class="{{.Status}}">{{statusLabel .Status}}</em></div>{{end}}
+<main class="shell">
+  <header class="head">
+    <div class="brand"><span class="mark" aria-hidden="true">W</span><h1>WeClaw 主服务 API</h1></div>
+    {{if .HasAccounts}}
+    <span class="state"><span class="dot"></span>服务在线，微信账号已加载</span>
+    {{else}}
+    <span class="state warn"><span class="dot"></span>服务在线，暂无可用微信账号</span>
+    {{end}}
+  </header>
+
+  <section class="section">
+    <div class="kv">
+      <div class="k">监听地址</div><div class="v"><code>{{.Addr}}</code></div>
+      <div class="k">已加载账号</div><div class="v">{{.AccountCount}}</div>
+      <div class="k">健康检查</div><div class="v"><a href="/health">/health</a></div>
+    </div>
   </section>
-  <div class="hint">聊天记录查看页在 <code>http://127.0.0.1:18022/</code>，这里是 WeClaw 主服务 API。</div>
+
+  <section class="section">
+    <div class="section-title">对外接口</div>
+    <div class="list">
+      <div class="row"><div><span class="method">GET</span><code>/health</code><div class="desc">返回 ok，表示主桥接 API 服务运行正常。</div></div></div>
+      <div class="row"><div><span class="method">POST</span><code>/api/send</code><div class="desc">发送微信文字、图片、视频或文件消息；多账号时请求体必须提供 bot_id。</div></div></div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-title">微信账号状态</div>
+    <div class="list">
+      {{range .Accounts}}
+      <div class="row">
+        <div>
+          <div class="acc-id">{{.BotID}}</div>
+          <div class="acc-user">扫码者：{{.ILinkUserID}}</div>
+        </div>
+        <span class="acc-status {{.Status}}"><span class="dot"></span>{{statusLabel .Status}}</span>
+      </div>
+      {{else}}
+      <div class="desc">暂无已加载账号。</div>
+      {{end}}
+    </div>
+  </section>
+
+  <footer class="foot">
+    <span>这里是 WeClaw 主桥接 API，日常对话与配置请访问本机后台。</span>
+    <a class="foot-link" href="http://127.0.0.1:18022/">打开 18022 管理后台</a>
+  </footer>
 </main>
 </body>
 </html>`))

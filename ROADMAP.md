@@ -2,9 +2,11 @@
 
 ## 当前阶段
 
-本地定制微信桥接运行中；2026-10-07 新增 owner Codex 模型管理，配套后台在相邻 wx-clawbot 项目，完整功能历史见其 ROADMAP.md。版本 1.2.5，运行产物 bin/weclaw，默认 Agent 已切为 codex，Claude CLI 会话支持带策略指纹校验的跨重启持久化。日常 Agent 与终端回复共用微信 Markdown 排版，owner 的 Mac 微信已验收标题编号、独立粗斜体、三列报价表和图片气泡。
+本地定制微信桥接运行中；2026-10-07 新增 owner Codex 模型管理，配套后台在相邻 wx-clawbot 项目，完整功能历史见其 ROADMAP.md。版本 1.2.6，运行产物 bin/weclaw，默认 Agent 已切为 codex，Claude CLI 会话支持带策略指纹校验的跨重启持久化，18011 状态页与 18022 三主题后台已同步重构上线。
 
 ## 已完成
+
+- 18011 主服务 API 状态页换肤（1.2.6）：`api/server.go` 同步采用与 18022 后台方案 A 一致的深炭黑精密暗调，去掉旧版 WhatsApp 配色，增加 18022 后台直达入口；`go test ./api`、`make deploy` 与实机页面截屏验收通过。
 
 - Claude CLI 会话跨重启持久化（1.2.5）。`CLIAgent` 通过可配置的 `SessionsPath`（启动入口传入 `~/.weclaw/sessions.json`）原子落盘会话映射，附带权限/人设策略指纹（策略变动自动丢弃旧会话不破隔离），并在 `--resume` 命中失效会话时自动清理并新开会话重试；本机运行配置默认 Agent 已切换为 `codex`。
 
@@ -30,6 +32,8 @@
 - messaging 全量测试的 TestProjectProgressReplyRecognizesFixedShortQuestions 使用过期项目快照，本次未改该无关测试。
 
 ## 最近验证
+
+- 2026-12-03：1.2.6 同步重构 18011 状态页为精密工业暗调；`go test ./api -count=1` 通过，`make deploy` 部署后 `weclaw --version` = 1.2.6、bridge running（PID 8835），18011 `/health` 与 `/` 及 18022 后台 `/`、`/assets/styles.css`、`/assets/app.js` 均返回 HTTP 200，Chrome 实机截屏验收通过。
 
 - 2026-12-03：1.2.5 完成 Claude CLI 会话跨重启持久化（5 项单元测试覆盖跨重启恢复、ResetSession 清理、人设/权限变更丢弃旧会话、失效 session 自动重试、多 agent 共存与损坏文件保护），`go test -race ./agent/... ./cmd/... ./config/...` 全通过。本机 `~/.weclaw/config.json` 的 `default_agent` 已改为 `codex`；补建 `/opt/homebrew/bin/weclaw` 软链接后 `make deploy` 一次通过，独立复验 `weclaw --version` 为 `1.2.5`，bridge 运行（PID 37983），日志确认 `default: codex`（codex app-server PID 42902 就绪）且 18011 监听正常。本次未主动发送微信测试消息，真实微信 `/claude` 重启续聊效果留待实际使用验收。
 
