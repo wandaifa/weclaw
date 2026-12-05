@@ -86,7 +86,7 @@ func TestOwnerTerminalFlowAndNonOwnerIsolation(t *testing.T) {
 	nonOwnerID := "stranger@im.wechat"
 
 	codexAgent := &recordingAgent{}
-	sharedAgent := &recordingAgent{}
+	sharedAgent := newSharedTestAgent(t)
 	h := newTestHandler()
 	h.defaultName = "codex"
 	h.agents["codex"] = codexAgent

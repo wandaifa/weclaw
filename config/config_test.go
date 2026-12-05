@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"testing"
+	"testing/fstest"
 )
 
 func TestAgentConfigUnmarshalEnv(t *testing.T) {
@@ -228,6 +229,30 @@ func TestAccessModeRoundTrip(t *testing.T) {
 	}
 	if out.AccessMode != AccessAllowlist {
 		t.Fatalf("AccessMode = %q, want allowlist", out.AccessMode)
+	}
+}
+
+func TestBuildOwnerSelection(t *testing.T) {
+	const original = "original@im.wechat"
+	const local = "local-user@im.wechat"
+	files := fstest.MapFS{"owner_id.default": &fstest.MapFile{Data: []byte(original + "\n")}}
+	if got := compiledOwnerID(files); got != original {
+		t.Fatalf("default owner %q", got)
+	}
+	files["owner_id.local"] = &fstest.MapFile{Data: []byte(local + "\n")}
+	if got := compiledOwnerID(files); got != local {
+		t.Fatalf("local owner %q", got)
+	}
+	for _, invalid := range []string{"", "opWlc", local + "\n" + original} {
+		t.Run("invalid local ID", func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("invalid local owner silently accepted")
+				}
+			}()
+			files["owner_id.local"] = &fstest.MapFile{Data: []byte(invalid)}
+			compiledOwnerID(files)
+		})
 	}
 }
 

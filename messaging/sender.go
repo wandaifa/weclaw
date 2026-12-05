@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math/rand/v2"
+	"sync/atomic"
 	"time"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
@@ -16,86 +18,225 @@ func NewClientID() string {
 	return uuid.New().String()
 }
 
-// SendTypingState sends a typing indicator to a user via the iLink sendtyping API.
-// It first fetches a typing_ticket via getconfig, then sends the typing status.
+// SendTypingState sends a one-off indicator for terminal sessions.
 func SendTypingState(ctx context.Context, client *ilink.Client, userID, contextToken string) error {
-	// Get typing ticket
-	configResp, err := client.GetConfig(ctx, userID, contextToken)
+	ticket, err := getTypingTicket(ctx, client, userID, contextToken)
 	if err != nil {
-		return fmt.Errorf("get config for typing: %w", err)
+		return err
 	}
-	if configResp.TypingTicket == "" {
-		return fmt.Errorf("no typing_ticket returned from getconfig")
-	}
-
-	// Send typing
-	if err := client.SendTyping(ctx, userID, configResp.TypingTicket, ilink.TypingStatusTyping); err != nil {
-		return fmt.Errorf("send typing: %w", err)
-	}
-
-	log.Printf("[sender] bot=%s sent typing indicator to %s", client.BotID(), userID)
-	return nil
+	return client.SendTyping(ctx, userID, ticket, ilink.TypingStatusTyping)
 }
 
-// typingRefreshInterval is how often the typing indicator is resent while an
-// agent call is in flight. WeChat's "对方正在输入" animation fades on its own
-// if not refreshed; previously it was only sent once at the start of a turn,
-// so long-running requests (e.g. image generation, which can take minutes)
-// went visibly silent partway through.
-const typingRefreshInterval = 8 * time.Second
+func getTypingTicket(ctx context.Context, client *ilink.Client, userID, contextToken string) (string, error) {
+	response, err := client.GetConfig(ctx, userID, contextToken)
+	if err != nil {
+		return "", fmt.Errorf("get config for typing: %w", err)
+	}
+	if response.Ret != 0 || response.TypingTicket == "" {
+		return "", fmt.Errorf("no typing ticket available (ret=%d)", response.Ret)
+	}
+	return response.TypingTicket, nil
+}
+
+const (
+	typingRefreshInterval = 5 * time.Second
+	typingCancelTimeout   = time.Second
+	typingPauseDuration   = 2 * time.Second
+	processingNoticeDelay = 20 * time.Second
+)
+
+type replyFeedbackKey struct{}
+
+type replyFeedback struct {
+	receivedAt    time.Time
+	ctx           context.Context
+	cancel        context.CancelFunc
+	noticeStarted atomic.Bool
+	typingStarted atomic.Bool
+	allowPauses   atomic.Bool
+	refresh       chan struct{}
+}
+
+// A merged turn keeps the first receipt. A separate context lets the final
+// reply cancel the text notice while typing continues through delivery.
+func withProcessingReceivedAt(ctx context.Context, receivedAt time.Time) context.Context {
+	if _, ok := ctx.Value(replyFeedbackKey{}).(*replyFeedback); ok {
+		return ctx
+	}
+	noticeCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	return context.WithValue(ctx, replyFeedbackKey{}, &replyFeedback{receivedAt: receivedAt, ctx: noticeCtx, cancel: cancel, refresh: make(chan struct{}, 1)})
+}
+
+func finishProcessingNotice(ctx context.Context) {
+	if state, ok := ctx.Value(replyFeedbackKey{}).(*replyFeedback); ok {
+		state.cancel()
+	}
+}
 
 // weChatTextSafetyLimitBytes is below the measured 16,121-byte iLink ceiling
 // for a raw bot text item, leaving room for the rest of the message envelope.
 const weChatTextSafetyLimitBytes = 16000
 
-func stillWorkingReply() string {
-	return "正在处理中，请稍等…"
+const imageGenerationNotice = "已收到生图请求，出图后发你。"
+
+func startReplyFeedback(ctx context.Context, client *ilink.Client, userID, contextToken, nudgeText string) (context.Context, func()) {
+	return startReplyFeedbackEvery(ctx, client, userID, contextToken, nudgeText, typingRefreshInterval)
 }
 
-func imageGenerationStillWorkingReply() string {
-	return "收到，正在生成图片，预计需要 1-2 分钟，请稍等~"
-}
-
-func longRunningStillWorkingReply() string {
-	return "收到，这个请求需要多花点时间处理，请稍等~"
-}
-
-// withTypingRefresh runs work() while periodically refreshing the typing
-// indicator. It immediately sends one ordinary processing notice. client may
-// be nil in tests; the notice and refreshes are skipped in that case.
-func withTypingRefresh(ctx context.Context, client *ilink.Client, userID, contextToken string, work func()) {
-	withTypingRefreshEvery(ctx, client, userID, contextToken, typingRefreshInterval, stillWorkingReply(), work)
-}
-
-// withTypingRefreshEvery sends one processing notice before work(), then
-// refreshes the typing indicator periodically until work returns.
-func withTypingRefreshEvery(ctx context.Context, client *ilink.Client, userID, contextToken string, refreshInterval time.Duration, nudgeText string, work func()) {
-	if client != nil {
-		if err := SendTextReply(ctx, client, userID, nudgeText, contextToken, NewClientID()); err != nil {
-			log.Printf("[handler] failed to send processing notice: %v", err)
-		}
+func startReplyFeedbackEvery(ctx context.Context, client *ilink.Client, userID, contextToken, nudgeText string, interval time.Duration) (context.Context, func()) {
+	ctx = withProcessingReceivedAt(ctx, time.Now())
+	state := ctx.Value(replyFeedbackKey{}).(*replyFeedback)
+	if nudgeText == "" {
+		// Only ordinary agent replies pause. The merge window and image tasks
+		// keep the continuous indicator until the turn type is known.
+		state.allowPauses.Store(true)
+		return startTyping(ctx, client, userID, contextToken, interval)
 	}
+	if client == nil || ctx.Err() != nil || !state.noticeStarted.CompareAndSwap(false, true) {
+		return ctx, func() {}
+	}
+	ctx, stopTyping := startTyping(ctx, client, userID, contextToken, interval)
+	stopParentWatch := context.AfterFunc(ctx, state.cancel)
+	timer := time.AfterFunc(time.Until(state.receivedAt.Add(processingNoticeDelay)), func() {
+		if ctx.Err() != nil || state.ctx.Err() != nil {
+			return
+		}
+		if err := SendTextReply(state.ctx, client, userID, nudgeText, contextToken, NewClientID()); err != nil {
+			if state.ctx.Err() == nil {
+				log.Printf("[handler] failed to send processing notice: %v", err)
+			}
+			return
+		}
+		// A delivered text can clear WeChat's indicator.
+		refreshReplyTyping(ctx)
+	})
+	return ctx, func() {
+		state.cancel()
+		timer.Stop()
+		stopParentWatch()
+		stopTyping()
+	}
+}
 
+// The merge queue can start typing before dispatch. Only its first caller
+// owns the worker, so nested handler cleanup cannot clear an active turn.
+func startTyping(ctx context.Context, client *ilink.Client, userID, contextToken string, interval time.Duration) (context.Context, func()) {
+	ctx = withProcessingReceivedAt(ctx, time.Now())
+	state := ctx.Value(replyFeedbackKey{}).(*replyFeedback)
+	if client == nil || ctx.Err() != nil || !state.typingStarted.CompareAndSwap(false, true) {
+		return ctx, func() {}
+	}
+	typingCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(refreshInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				if client == nil {
-					continue
-				}
-				if err := SendTypingState(ctx, client, userID, contextToken); err != nil {
-					log.Printf("[handler] failed to refresh typing state: %v", err)
-				}
-			}
-		}
+		defer close(done)
+		keepTyping(typingCtx, client, userID, contextToken, interval, state)
 	}()
-	work()
-	close(done)
+	return ctx, func() {
+		cancel()
+		// The next queued turn begins only after the bounded cancel completes.
+		<-done
+	}
+}
+
+func refreshReplyTyping(ctx context.Context) {
+	state, ok := ctx.Value(replyFeedbackKey{}).(*replyFeedback)
+	if !ok || !state.typingStarted.Load() {
+		return
+	}
+	select {
+	case state.refresh <- struct{}{}:
+	default:
+	}
+}
+
+func cancelTyping(ctx context.Context, client *ilink.Client, userID, ticket string) error {
+	ctx, cancel := context.WithTimeout(ctx, typingCancelTimeout)
+	defer cancel()
+	return client.SendTyping(ctx, userID, ticket, ilink.TypingStatusCancel)
+}
+
+// Intervals are measured between pause starts, including the two seconds off.
+func nextTypingPauseInterval(completedPauses int) time.Duration {
+	switch completedPauses {
+	case 0:
+		return 5 * time.Second
+	case 1, 2:
+		return 6*time.Second + rand.N(time.Second)
+	default:
+		return 15*time.Second + rand.N(5*time.Second)
+	}
+}
+
+func keepTyping(ctx context.Context, client *ilink.Client, userID, contextToken string, interval time.Duration, state *replyFeedback) {
+	var ticket string
+	var pauseAt time.Time
+	updates := 0
+	pauses := 0
+	for ctx.Err() == nil {
+		var err error
+		if ticket == "" {
+			ticket, err = getTypingTicket(ctx, client, userID, contextToken)
+		}
+		if err == nil {
+			err = client.SendTyping(ctx, userID, ticket, ilink.TypingStatusTyping)
+		}
+		if err == nil {
+			updates++
+			if pauseAt.IsZero() {
+				pauseAt = time.Now().Add(nextTypingPauseInterval(pauses))
+			}
+		} else if ctx.Err() == nil {
+			log.Printf("[handler] failed to refresh typing state: %v", err)
+			ticket = "" // Re-fetch after a rejected or expired ticket.
+			pauseAt = time.Time{}
+		}
+
+		delay := interval
+		if state.allowPauses.Load() && !pauseAt.IsZero() {
+			delay = min(delay, time.Until(pauseAt))
+		}
+		select {
+		case <-ctx.Done():
+			continue
+		case <-time.After(delay):
+		case <-state.refresh:
+		}
+		if ctx.Err() != nil || !state.allowPauses.Load() || pauseAt.IsZero() || time.Now().Before(pauseAt) {
+			continue
+		}
+
+		pauseAt = time.Time{}
+		if err := cancelTyping(ctx, client, userID, ticket); err != nil {
+			if ctx.Err() == nil {
+				log.Printf("[handler] failed to pause typing state: %v", err)
+				ticket = ""
+			}
+			continue
+		}
+		pauses++
+		pauseAt = time.Now().Add(nextTypingPauseInterval(pauses))
+		// The service acknowledged the pause. A refresh during this gap must
+		// not relight the indicator, including when the final reply is sent.
+		select {
+		case <-ctx.Done():
+			log.Printf("[sender] bot=%s typing ended during pause after %d accepted updates (%d pauses)", client.BotID(), updates, pauses)
+			return
+		case <-time.After(typingPauseDuration):
+		}
+		// Resuming already covers any refresh requested during the pause.
+		select {
+		case <-state.refresh:
+		default:
+		}
+	}
+	if ticket != "" {
+		if err := cancelTyping(context.WithoutCancel(ctx), client, userID, ticket); err != nil {
+			log.Printf("[handler] failed to clear typing state: %v", err)
+		} else {
+			log.Printf("[sender] bot=%s typing cleared after %d accepted updates (%d pauses)", client.BotID(), updates, pauses)
+		}
+	}
 }
 
 // ReplyMeta carries optional persistence context for a reply: which agent

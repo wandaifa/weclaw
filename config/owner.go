@@ -1,25 +1,41 @@
 package config
 
-// ownerUserIDs are the only WeChat identities with unrestricted access to the
-// shared codex agent. Intentionally hardcoded rather than stored in
-// config.json: owner status must not be changeable through the internal
-// permissions API or a config file edit.
-var ownerUserIDs = map[string]bool{
-	"o9cq80ykt-8P0b7crARaJZtX1T9g@im.wechat": true, // personal WeChat
-}
+import (
+	"embed"
+	"errors"
+	"io/fs"
+	"regexp"
+	"strings"
+)
 
-// IsOwner reports whether userID is the project owner.
-func IsOwner(userID string) bool {
-	return ownerUserIDs[userID]
-}
+// These files are captured by the Go compiler. The running bridge never
+// consults editable files or the permissions API to determine its owner.
+//
+//go:embed owner_id.default owner_id.*
+var ownerBuildFiles embed.FS
 
-// OwnerUserIDs returns the owner WeChat IDs, for display purposes only (e.g.
-// labeling them "administrator" in the permissions admin UI). Not settable
-// through any API.
-func OwnerUserIDs() []string {
-	ids := make([]string, 0, len(ownerUserIDs))
-	for id := range ownerUserIDs {
-		ids = append(ids, id)
+var wechatUserID = regexp.MustCompile(`^[A-Za-z0-9_-]+@im\.wechat$`)
+
+var ownerUserID = compiledOwnerID(ownerBuildFiles)
+
+func compiledOwnerID(files fs.ReadFileFS) string {
+	data, err := files.ReadFile("owner_id.local")
+	if errors.Is(err, fs.ErrNotExist) {
+		data, err = files.ReadFile("owner_id.default")
 	}
-	return ids
+	id := strings.TrimSpace(string(data))
+	if err != nil || !wechatUserID.MatchString(id) {
+		panic("WeClaw build requires exactly one valid owner WeChat user ID")
+	}
+	return id
+}
+
+// IsOwner checks the full sender ID against the single owner of this build.
+func IsOwner(userID string) bool {
+	return userID == ownerUserID
+}
+
+// OwnerUserIDs returns a fresh slice for read-only administrative displays.
+func OwnerUserIDs() []string {
+	return []string{ownerUserID}
 }

@@ -74,7 +74,7 @@ func TestQuotedBotReplyIsResolvedForAgent(t *testing.T) {
 	}
 
 	h := NewHandler(nil, nil)
-	fake := &recordingAgent{}
+	fake := newSharedTestAgent(t)
 	h.SetDefaultAgent("codex-shared", fake)
 	h.HandleMessage(context.Background(), client, quotedMessage("user-a@im.wechat", "第二条展开说说", 2, `{"message_item":{"msg_id":"9001"}}`))
 	// A different user quoting the same server ID must not see user-a's message.
@@ -123,7 +123,7 @@ func TestQuotedMessageIsNotMerged(t *testing.T) {
 	if err := h.SetMergeSettings(MergeSettings{IdleDelay: time.Second, MaxWait: 2 * time.Second, MaxMessages: 10, MaxChars: 4000}); err != nil {
 		t.Fatal(err)
 	}
-	fake := &recordingAgent{}
+	fake := newSharedTestAgent(t)
 	h.SetDefaultAgent("codex-shared", fake)
 	h.HandleMessage(context.Background(), client, newTestMessage("user-a@im.wechat", "第一句", 1))
 	h.HandleMessage(context.Background(), client, quotedMessage("user-a@im.wechat", "这个呢", 2, `{"message_item":{"msg_id":"9001"}}`))
@@ -181,7 +181,7 @@ func TestQuotedOwnMessageIsResolvedForAgent(t *testing.T) {
 	srv := newIDIlinkServer(t)
 	client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot1@im.bot", BaseURL: srv.URL})
 	h := NewHandler(nil, nil)
-	fake := &recordingAgent{}
+	fake := newSharedTestAgent(t)
 	h.SetDefaultAgent("codex-shared", fake)
 
 	full := "我今天要测试不分文字引用功能。我今天要测试"

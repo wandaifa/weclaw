@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/fastclaw-ai/weclaw/ilink"
 )
 
 func TestExtractLocalAttachmentPaths(t *testing.T) {
@@ -28,7 +31,7 @@ func TestExtractLocalAttachmentPaths(t *testing.T) {
 		filepath.Join(dir, "folder"),
 	}, "\n")
 
-	got := extractLocalAttachmentPaths(reply)
+	got := extractLocalAttachmentPaths(reply, true)
 	if len(got) != 2 {
 		t.Fatalf("expected 2 paths, got %d (%v)", len(got), got)
 	}
@@ -113,5 +116,64 @@ func TestRewriteReplyWithAttachmentResults(t *testing.T) {
 	}
 	if !strings.Contains(got, "附件发送失败：archive.zip") {
 		t.Fatalf("expected failure note, got %q", got)
+	}
+}
+
+func TestSharedInboundUsesConversationAndConfinedDestination(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	h := newTestHandler()
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "one@im.bot"})
+	peerBot := ilink.NewClient(&ilink.Credentials{ILinkBotID: "two@im.bot"})
+	user := "sender"
+	path, err := saveInboundMedia(defaultInboundMediaDir("file"), user, "file", "note.txt", []byte("private test"), "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := pendingMedia{Kind: "file", Name: "note.txt", Path: path}
+	h.addPendingMedia(client, user, input)
+	if got := h.withPendingMediaContext(peerBot, user, "plain", true); got != "plain" {
+		t.Fatal("another bot consumed the pending file")
+	}
+	if got := h.withPendingMediaContext(client, "peer", "plain", true); got != "plain" {
+		t.Fatal("another sender consumed the pending file")
+	}
+	got := h.withPendingMediaContext(client, user, "summarize", true)
+	workspace := userSandboxDir(user)
+	dst := filepath.Join(workspace, sharedInboundDirectory, sharedInboundFilePrefix+filepath.Base(path))
+	if !strings.Contains(got, dst) || strings.Contains(got, path) {
+		t.Fatalf("staged input did not point only into the user workspace: %q", got)
+	}
+	data, err := readSharedAttachment(dst, []string{workspace})
+	if err != nil || string(data) != "private test" {
+		t.Fatalf("staged bytes = %q, err %v", data, err)
+	}
+	if _, err := stageSharedInbound(user, input); err == nil {
+		t.Fatal("staging must not overwrite an existing private file")
+	}
+	other := userSandboxDir("other")
+	if err := os.Symlink(workspace, filepath.Join(other, sharedInboundDirectory)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageSharedInbound("other", input); err == nil {
+		t.Fatal("accepted a redirected staging directory")
+	}
+}
+
+func TestCleanupStagedMediaKeepsOtherWorkspaceFiles(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ws := userSandboxDir("test")
+	inbox := filepath.Join(ws, sharedInboundDirectory)
+	writeAgedFile(t, inbox, sharedInboundFilePrefix+"old.pdf", 200*24*time.Hour)
+	writeAgedFile(t, inbox, sharedInboundFilePrefix+"recent.pdf", time.Hour)
+	writeAgedFile(t, inbox, "personal.txt", 200*24*time.Hour)
+	writeAgedFile(t, ws, sharedInboundFilePrefix+"elsewhere.pdf", 200*24*time.Hour)
+	count, err := CleanupExpiredMedia(180)
+	if err != nil || count != 1 {
+		t.Fatalf("cleaned %d private files: %v", count, err)
+	}
+	for _, path := range []string{filepath.Join(inbox, "personal.txt"), filepath.Join(inbox, sharedInboundFilePrefix+"recent.pdf"), filepath.Join(ws, sharedInboundFilePrefix+"elsewhere.pdf")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

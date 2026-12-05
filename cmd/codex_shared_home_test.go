@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/fastclaw-ai/weclaw/config"
 )
 
 func TestEnsureCodexSharedHomeCreatesSymlinkAndMinimalConfig(t *testing.T) {
@@ -84,5 +86,41 @@ func TestEnsureCodexSharedHomeMissingRealAuthIsNotFatal(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(sharedHome, "auth.json")); !os.IsNotExist(err) {
 		t.Fatal("should not create a symlink to a target that doesn't exist")
+	}
+}
+
+func TestSharedCodexConfigResolvesBinaryAndRequiresPrivateHome(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real, shared := filepath.Join(dir, "codex"), filepath.Join(dir, "shared")
+	link := filepath.Join(dir, "codex-link")
+	if err := os.WriteFile(real, []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(shared, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.AgentConfig{Type: "acp", Command: link, Args: []string{"app-server", "--listen", "stdio://"}, Env: map[string]string{"CODEX_HOME": shared}}
+	out, err := sharedCodexConfig(cfg, shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Command != real || out.Env["HOME"] != shared || out.Env["CODEX_HOME"] != shared || cfg.Env["HOME"] != "" || len(cfg.Args) != 3 {
+		t.Fatal("shared startup did not isolate its home and command")
+	}
+	got := strings.Join(out.Args, " ")
+	for _, value := range []string{"weclaw-read-only.filesystem", "weclaw-workspace-write.filesystem", `":minimal"="read"`, `".codex"="deny"`, real, "--disable apps", "--disable computer_use"} {
+		if !strings.Contains(got, value) {
+			t.Fatalf("missing shared permission setting %q", value)
+		}
+	}
+	cfg.Env["CODEX_HOME"] = dir
+	if _, err = sharedCodexConfig(cfg, shared); err == nil {
+		t.Fatal("allowed an unrelated CODEX_HOME")
 	}
 }

@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,7 +59,7 @@ type Handler struct {
 	contextTokens       sync.Map       // map[userID]contextToken
 	saveDir             string         // directory to save images/files to
 	seenMsgs            sync.Map       // map[int64]time.Time — dedup by message_id
-	pendingMedia        sync.Map       // map[userID][]pendingMedia — inbound files/videos waiting for a text instruction
+	pendingMedia        sync.Map       // map[botID+userID][]pendingMedia — inbound files/videos waiting for a text instruction
 	activeChats         sync.Map       // map[userID]time.Time — prevent overlapping turns across agents for one user
 	chatQueues          sync.Map       // map[botID+userID]*chatQueue — serializes one conversation's turns
 	chatWG              sync.WaitGroup // tracks in-flight runChatQueue goroutines; see waitForIdle
@@ -173,6 +175,8 @@ type chatQueue struct {
 	wake             chan struct{}
 	running          bool
 	overloadNotified bool
+	waitNoticeDone   chan struct{}
+	currentContext   context.Context
 }
 
 type chatJob struct {
@@ -408,18 +412,9 @@ func (h *Handler) personaOverride(userID string) (personaName string, override a
 	return name, agent.PersonaOverride{SafeMode: true, SystemPrompt: text}
 }
 
-// personaOverrideForUser resolves the agent.PersonaOverride to apply for one
-// conversation, owner or not: the owner gets FullToolAccess (no SafeMode, no
-// SystemPrompt override — only tool access changes for them), everyone else
-// gets personaOverride's sanitized non-owner override unchanged. Both
-// chatWithAgent (text turns) and handleImageMessage (image turns) must call
-// this same helper rather than re-deriving the owner/non-owner branch
-// independently — this project has been bitten before by the same logic
-// drifting apart across sibling dispatch paths (see PersonaOverride's and
-// TestHandleImageMessageSetsPersonaOverrideBeforeChatWithImage's doc
-// comments for the 2026-07-24 incident this guards against).
-func (h *Handler) personaOverrideForUser(userID string) agent.PersonaOverride {
-	if config.IsOwner(userID) {
+// The shared instance uses its sanitized persona for every caller.
+func (h *Handler) personaOverrideForUser(userID, agentName string) agent.PersonaOverride {
+	if config.IsOwner(userID) && agentName != defaultNonOwnerAgentName {
 		return agent.PersonaOverride{FullToolAccess: true}
 	}
 	_, override := h.personaOverride(userID)
@@ -492,6 +487,9 @@ func (h *Handler) PermissionsSnapshot() []PermissionSnapshot {
 	defer h.mu.RUnlock()
 	out := make([]PermissionSnapshot, 0, len(h.permissions))
 	for userID, perm := range h.permissions {
+		if config.IsOwner(userID) {
+			continue
+		}
 		out = append(out, PermissionSnapshot{
 			UserID: userID, Level: perm.Level, DailyLimit: perm.DailyLimit, Blocked: perm.Blocked,
 			Persona: h.userPersonas[userID],
@@ -819,6 +817,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		// Clean up old entries periodically (fire-and-forget)
 		go h.cleanSeenMsgs()
 	}
+	ctx = withProcessingReceivedAt(ctx, time.Now())
 	botID := client.BotID()
 	logMessageMeta(botID, msg)
 	text := extractText(msg)
@@ -847,23 +846,44 @@ func (h *Handler) enqueueChat(key string, job chatJob) (queued, notifyOverload b
 	value, _ := h.chatQueues.LoadOrStore(key, &chatQueue{wake: make(chan struct{}, 1)})
 	queue := value.(*chatQueue)
 	queue.mu.Lock()
-	defer queue.mu.Unlock()
 	if len(queue.jobs) >= maxQueuedMessages {
 		notifyOverload = !queue.overloadNotified
 		queue.overloadNotified = true
+		queue.mu.Unlock()
 		return false, notifyOverload
+	}
+	var noticeDone chan struct{}
+	activeCtx := queue.currentContext
+	if job.mergeable && job.client != nil && queue.waitNoticeDone == nil {
+		_, active := h.activeChats.Load(key)
+		if active && (config.IsOwner(job.msg.FromUserID) || h.checkAccess(job.msg.FromUserID)) {
+			noticeDone = make(chan struct{})
+			queue.waitNoticeDone = noticeDone
+		}
 	}
 	queue.jobs = append(queue.jobs, job)
 	select {
 	case queue.wake <- struct{}{}:
 	default:
 	}
-	if queue.running {
-		return true, false
+	if !queue.running {
+		queue.running = true
+		h.chatWG.Add(1)
+		go h.runChatQueue(queue)
 	}
-	queue.running = true
-	h.chatWG.Add(1)
-	go h.runChatQueue(queue)
+	queue.mu.Unlock()
+	if noticeDone != nil {
+		go func() {
+			defer close(noticeDone)
+			ctx, cancel := context.WithTimeout(job.ctx, 3*time.Second)
+			defer cancel()
+			if err := SendTextReply(ctx, job.client, job.msg.FromUserID, "已收到，上一条处理完就接着处理。", job.msg.ContextToken, NewClientID()); err != nil {
+				log.Printf("[handler] failed to send waiting notice to %s: %v", job.msg.FromUserID, err)
+			} else if activeCtx != nil {
+				refreshReplyTyping(activeCtx)
+			}
+		}()
+	}
 	return true, false
 }
 
@@ -881,24 +901,41 @@ func (h *Handler) runChatQueue(queue *chatQueue) {
 		queue.mu.Lock()
 		if len(queue.jobs) == 0 {
 			queue.running = false
+			queue.currentContext = nil
 			queue.mu.Unlock()
 			return
 		}
 		job := queue.jobs[0]
+		queue.currentContext = job.ctx
 		queue.jobs = queue.jobs[1:]
+		noticeDone := queue.waitNoticeDone
+		queue.waitNoticeDone = nil
 		if len(queue.jobs) < maxQueuedMessages {
 			queue.overloadNotified = false
 		}
 		queue.mu.Unlock()
+		// Keep the next turn's replies behind its queue receipt, even during a slow send.
+		if noticeDone != nil {
+			<-noticeDone
+		}
 		if job.run != nil {
 			job.run()
 			continue
 		}
-		if job.mergeable {
-			job = h.mergeQueuedText(queue, job)
-		}
-		h.handleMessage(job.ctx, job.client, job.msg)
+		h.processQueuedMessage(queue, job)
 	}
+}
+
+func (h *Handler) processQueuedMessage(queue *chatQueue, job chatJob) {
+	if job.mergeable {
+		if config.IsOwner(job.msg.FromUserID) || h.checkAccess(job.msg.FromUserID) {
+			ctx, stopTyping := startTyping(job.ctx, job.client, job.msg.FromUserID, job.msg.ContextToken, typingRefreshInterval)
+			defer stopTyping()
+			job.ctx = ctx
+		}
+		job = h.mergeQueuedText(queue, job)
+	}
+	h.handleMessage(job.ctx, job.client, job.msg)
 }
 
 func (h *Handler) isMergeableText(text string) bool {
@@ -1164,13 +1201,6 @@ func (h *Handler) handleMessage(ctx context.Context, client *ilink.Client, msg i
 		return
 	}
 
-	// Send typing indicator
-	go func() {
-		if typingErr := SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken); typingErr != nil {
-			log.Printf("[handler] failed to send typing state: %v", typingErr)
-		}
-	}()
-
 	if len(knownNames) == 1 {
 		// Single agent
 		h.sendToNamedAgent(ctx, client, msg, knownNames[0], message, clientID)
@@ -1212,12 +1242,6 @@ func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, 
 		return
 	}
 
-	go func() {
-		if typingErr := SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken); typingErr != nil {
-			log.Printf("[handler] failed to send typing state: %v", typingErr)
-		}
-	}()
-
 	agentName, ag, selected := h.selectedAgent(msg.FromUserID)
 
 	wait, ok := h.tryBeginChat(chatKey(client, msg.FromUserID))
@@ -1233,22 +1257,26 @@ func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, 
 		return
 	}
 
+	ctx, stopFeedback := startReplyFeedback(ctx, client, msg.FromUserID, msg.ContextToken, processingNoticeFor(text))
+	defer stopFeedback()
+
 	if ag == nil && selected {
 		var err error
 		ag, err = h.getAgent(ctx, agentName)
 		if err != nil {
 			log.Printf("[handler] selected agent %q not available: %v", agentName, err)
+			finishProcessingNotice(ctx)
 			SendTextReply(ctx, client, msg.FromUserID, agentFailureReply(agentName, err), msg.ContextToken, clientID)
 			return
 		}
 	}
 
-	text = h.withPendingMediaContext(msg.FromUserID, text)
+	text = h.withPendingMediaContext(client, msg.FromUserID, text, agentName == defaultNonOwnerAgentName)
 	var reply string
 	var elapsed time.Duration
 	if ag != nil {
 		var err error
-		reply, elapsed, err = h.chatWithAgent(ctx, client, ag, msg.FromUserID, msg.ContextToken, text)
+		reply, elapsed, err = h.chatWithAgent(ctx, client, ag, agentName, msg.FromUserID, text)
 		if err != nil {
 			reply = agentFailureReply(agentName, err)
 		}
@@ -1304,48 +1332,15 @@ func shouldRedirectClaudeImageGeneration(agentName, text string) bool {
 	return isLikelyImageGenerationRequest(text)
 }
 
-// processingNoticeFor picks the one-time notice sent immediately before the
-// selected agent starts work.
+// Only image generation gets a text receipt for a slow turn.
 func processingNoticeFor(message string) string {
 	if isLikelyImageGenerationRequest(message) {
-		return imageGenerationStillWorkingReply()
+		return imageGenerationNotice
 	}
-	if isLikelyLongRunningRequest(message) {
-		return longRunningStillWorkingReply()
-	}
-	return stillWorkingReply()
+	return ""
 }
 
-// isLikelyLongRunningRequest heuristically detects other known-slow request
-// types besides image generation: web search / live lookups and long-form
-// writing (reports, plans, deep research) both routinely take longer than
-// an ordinary chat reply because they involve multiple tool calls or a lot
-// of generated content. Deliberately uses multi-character compound phrases
-// rather than single generic verbs (分析/整理/总结 etc. are used constantly
-// for both fast and slow requests, so matching on those alone would
-// misfire on quick questions).
-func isLikelyLongRunningRequest(text string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(text))
-	phrases := []string{
-		"联网搜索", "帮我搜索", "帮我查一下", "上网查", "搜一下最新",
-		"深度研究", "深度调研", "做一份调研",
-		"写一份报告", "写一份方案", "写一篇报告", "写一篇方案",
-		"生成一份报告", "生成一份方案", "整理一份报告", "整理一份方案",
-		"写一份详细", "写一份完整", "详细分析一下并", "帮我做一份",
-	}
-	for _, phrase := range phrases {
-		if strings.Contains(normalized, phrase) {
-			return true
-		}
-	}
-	return false
-}
-
-// isLikelyImageGenerationRequest heuristically detects a request to
-// generate/draw an image (as opposed to analyzing/describing an existing
-// one). Used both to redirect claude (which can't generate images) to codex,
-// and to pick a shorter, more specific "还在处理中" nudge threshold for
-// requests already known to be slow (see chatWithAgent).
+// isLikelyImageGenerationRequest detects image creation prompts for notices and Claude routing.
 func isLikelyImageGenerationRequest(text string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(text))
 	exclusions := []string{
@@ -1429,16 +1424,20 @@ func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, ms
 		return
 	}
 
-	message = h.withPendingMediaContext(msg.FromUserID, message)
+	ctx, stopFeedback := startReplyFeedback(ctx, client, msg.FromUserID, msg.ContextToken, processingNoticeFor(message))
+	defer stopFeedback()
+
+	message = h.withPendingMediaContext(client, msg.FromUserID, message, name == defaultNonOwnerAgentName)
 	ag, agErr := h.getAgent(ctx, name)
 	if agErr != nil {
 		log.Printf("[handler] agent %q not available: %v", name, agErr)
 		reply := agentFailureReply(name, agErr)
+		finishProcessingNotice(ctx)
 		SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID)
 		return
 	}
 
-	reply, elapsed, err := h.chatWithAgent(ctx, client, ag, msg.FromUserID, msg.ContextToken, message)
+	reply, elapsed, err := h.chatWithAgent(ctx, client, ag, name, msg.FromUserID, message)
 	if err != nil {
 		reply = agentFailureReply(name, err)
 	}
@@ -1456,7 +1455,10 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 	}
 	defer h.endChat(chatKey(client, msg.FromUserID))
 
-	message = h.withPendingMediaContext(msg.FromUserID, message)
+	ctx, stopFeedback := startReplyFeedback(ctx, client, msg.FromUserID, msg.ContextToken, processingNoticeFor(message))
+	defer stopFeedback()
+
+	message = h.withPendingMediaContext(client, msg.FromUserID, message, slices.Contains(names, defaultNonOwnerAgentName))
 	type result struct {
 		name    string
 		reply   string
@@ -1472,7 +1474,7 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 				ch <- result{name: n, reply: agentFailureReply(n, err)}
 				return
 			}
-			reply, elapsed, err := h.chatWithAgent(ctx, client, ag, msg.FromUserID, msg.ContextToken, message)
+			reply, elapsed, err := h.chatWithAgent(ctx, client, ag, n, msg.FromUserID, message)
 			if err != nil {
 				ch <- result{name: n, reply: agentFailureReply(n, err)}
 				return
@@ -1482,29 +1484,43 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 	}
 
 	// Send replies as they arrive
-	for range names {
+	for i := range names {
 		r := <-ch
 		reply := fmt.Sprintf("[%s] %s", r.name, r.reply)
 		clientID := NewClientID()
 		h.sendReplyWithMedia(ctx, client, msg, r.name, reply, clientID, r.elapsed)
+		if i < len(names)-1 {
+			refreshReplyTyping(ctx)
+		}
 	}
 }
 
 // sendReplyWithMedia sends a text reply and any extracted image URLs.
 func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, reply, clientID string, elapsed time.Duration) {
-	imageURLs := ExtractImageURLs(reply)
-	attachmentPaths := extractLocalAttachmentPaths(reply)
-	allowedRoots := h.allowedAttachmentRoots(agentName)
+	finishProcessingNotice(ctx)
+	shared := agentName == defaultNonOwnerAgentName
+	attachmentPaths := extractLocalAttachmentPaths(reply, !shared)
+	var allowedRoots []string
+	if len(attachmentPaths) > 0 {
+		allowedRoots = h.allowedAttachmentRoots(agentName, msg.FromUserID)
+	}
 
 	var sentPaths []string
 	var failedPaths []string
 	for _, attachmentPath := range attachmentPaths {
-		if !isAllowedAttachmentPath(attachmentPath, allowedRoots) {
-			log.Printf("[handler] rejected attachment outside allowed roots for agent %q: %s", agentName, attachmentPath)
-			failedPaths = append(failedPaths, attachmentPath)
-			continue
+		var err error
+		if shared {
+			var data []byte
+			data, err = readSharedAttachment(attachmentPath, allowedRoots)
+			if err == nil {
+				err = sendMediaData(ctx, client, msg.FromUserID, filepath.Base(attachmentPath), attachmentPath, data, inferContentType(attachmentPath), msg.ContextToken)
+			}
+		} else if isAllowedAttachmentPath(attachmentPath, allowedRoots) {
+			err = SendMediaFromPath(ctx, client, msg.FromUserID, attachmentPath, msg.ContextToken)
+		} else {
+			err = os.ErrPermission
 		}
-		if err := SendMediaFromPath(ctx, client, msg.FromUserID, attachmentPath, msg.ContextToken); err != nil {
+		if err != nil {
 			log.Printf("[handler] failed to send attachment to %s: %v", msg.FromUserID, err)
 			failedPaths = append(failedPaths, attachmentPath)
 			continue
@@ -1518,24 +1534,36 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 		log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 	}
 
-	for _, imgURL := range imageURLs {
+	// Shared replies keep remote URLs in the text. Fetching them using the
+	// bridge's network access would defeat the agent's network restrictions.
+	if shared {
+		return
+	}
+	for _, imgURL := range ExtractImageURLs(reply) {
 		if err := SendMediaFromURL(ctx, client, msg.FromUserID, imgURL, msg.ContextToken); err != nil {
 			log.Printf("[handler] failed to send image to %s: %v", msg.FromUserID, err)
 		}
 	}
 }
 
-func (h *Handler) allowedAttachmentRoots(agentName string) []string {
-	roots := []string{
-		defaultAttachmentWorkspace(),
-		defaultCodexGeneratedImagesRoot(),
-	}
-
+func (h *Handler) allowedAttachmentRoots(agentName, userID string) []string {
 	h.mu.RLock()
 	agentDir := h.agentWorkDirs[agentName]
 	codexHome := h.agentCodexHomes[agentName]
+	ag := h.agents[agentName]
 	h.mu.RUnlock()
 
+	if agentName == defaultNonOwnerAgentName {
+		roots := []string{userSandboxDir(userID)}
+		if provider, ok := ag.(interface{ GeneratedImagesDir(string) string }); ok && codexHome != "" {
+			dir := provider.GeneratedImagesDir(userID)
+			if dir != "" && filepath.Dir(dir) == filepath.Join(codexHome, "generated_images") {
+				roots = append(roots, dir)
+			}
+		}
+		return roots
+	}
+	roots := []string{defaultAttachmentWorkspace(), defaultCodexGeneratedImagesRoot()}
 	if agentDir != "" {
 		roots = append(roots, agentDir)
 	}
@@ -1546,29 +1574,34 @@ func (h *Handler) allowedAttachmentRoots(agentName string) []string {
 	return roots
 }
 
-// chatWithAgent sends a message to an agent and returns the reply, with
-// logging. client/contextToken are used to keep the WeChat typing indicator
-// alive for the duration of the call (see withTypingRefresh) — client may be
-// nil in tests that never run long enough to reach a refresh tick.
-func (h *Handler) chatWithAgent(ctx context.Context, client *ilink.Client, ag agent.Agent, userID, contextToken, message string) (string, time.Duration, error) {
+// prepareConversation applies the selected agent's scope before it can open a session.
+func (h *Handler) prepareConversation(ag agent.Agent, agentName, userID string) error {
 	if pa, ok := ag.(agent.PolicyAwareAgent); ok {
-		pa.SetConversationPolicy(userID, h.conversationPolicy(userID))
+		policy := h.conversationPolicy(userID, agentName)
+		if policy.Level != agent.SandboxFullAccess && policy.Cwd == "" {
+			return fmt.Errorf("private workspace unavailable")
+		}
+		pa.SetConversationPolicy(userID, policy)
+	} else if agentName == defaultNonOwnerAgentName {
+		return fmt.Errorf("shared agent does not support workspace permissions")
 	}
 	if pa, ok := ag.(agent.PersonaAwareAgent); ok {
-		pa.SetPersonaOverride(userID, h.personaOverrideForUser(userID))
+		pa.SetPersonaOverride(userID, h.personaOverrideForUser(userID, agentName))
+	}
+	return nil
+}
+
+// chatWithAgent runs a prepared conversation and resolves any quoted message.
+func (h *Handler) chatWithAgent(ctx context.Context, client *ilink.Client, ag agent.Agent, agentName, userID, message string) (string, time.Duration, error) {
+	if err := h.prepareConversation(ag, agentName, userID); err != nil {
+		return "", 0, err
 	}
 
 	info := ag.Info()
 	log.Printf("[handler] dispatching to agent (%s) for %s", info, userID)
 
-	nudgeText := processingNoticeFor(message)
-
 	start := time.Now()
-	var reply string
-	var err error
-	withTypingRefreshEvery(ctx, client, userID, contextToken, typingRefreshInterval, nudgeText, func() {
-		reply, err = ag.Chat(ctx, userID, withQuotedContext(ctx, client, userID, message))
-	})
+	reply, err := ag.Chat(ctx, userID, withQuotedContext(ctx, client, userID, message))
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -1580,11 +1613,10 @@ func (h *Handler) chatWithAgent(ctx context.Context, client *ilink.Client, ag ag
 	return reply, elapsed, nil
 }
 
-// conversationPolicy resolves the sandbox tier for one WeChat user. Owners get
-// today's unrestricted behavior; everyone else is confined to a private
-// directory, read-only unless explicitly upgraded via the permissions API.
-func (h *Handler) conversationPolicy(userID string) agent.ConversationPolicy {
-	if config.IsOwner(userID) {
+// The shared Codex instance also uses a private, read-only directory for owners.
+func (h *Handler) conversationPolicy(userID, agentName string) agent.ConversationPolicy {
+	owner := config.IsOwner(userID)
+	if owner && agentName != defaultNonOwnerAgentName {
 		return agent.ConversationPolicy{Level: agent.SandboxFullAccess}
 	}
 
@@ -1593,7 +1625,7 @@ func (h *Handler) conversationPolicy(userID string) agent.ConversationPolicy {
 	h.mu.RUnlock()
 
 	level := agent.SandboxReadOnly
-	if ok && perm.Level == config.PermissionWorkspaceWrite {
+	if !owner && ok && perm.Level == config.PermissionWorkspaceWrite {
 		level = agent.SandboxWorkspaceWrite
 	}
 	dir := userSandboxDir(userID)
@@ -1626,10 +1658,15 @@ func sanitizeUserIDForPath(userID string) string {
 func userSandboxDir(userID string) string {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		home = os.TempDir()
+		return ""
 	}
 	dir := filepath.Join(home, ".weclaw", "workspaces", sanitizeUserIDForPath(userID))
-	os.MkdirAll(dir, 0o700)
+	root, err := openPrivateRoot(dir, true)
+	if err != nil {
+		log.Printf("[handler] private workspace unavailable: %v", err)
+		return ""
+	}
+	root.Close()
 	return dir
 }
 
@@ -1733,6 +1770,9 @@ func (h *Handler) resetDefaultSession(ctx context.Context, userID string) string
 	if ag == nil {
 		return "No agent running."
 	}
+	if err := h.prepareConversation(ag, name, userID); err != nil {
+		return agentFailureReply(name, err)
+	}
 	displayName := ag.Info().Name
 	sessionID, err := ag.ResetSession(ctx, userID)
 	if err != nil {
@@ -1745,7 +1785,7 @@ func (h *Handler) resetDefaultSession(ctx context.Context, userID string) string
 	return fmt.Sprintf("已创建新的%s会话", displayName)
 }
 
-// handleCwd handles the /cwd command. It updates the working directory for all running agents.
+// handleCwd updates the working directory of agents that use the owner workspace.
 func (h *Handler) handleCwd(trimmed, userID string) string {
 	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/cwd"))
 	if arg == "" {
@@ -1786,11 +1826,13 @@ func (h *Handler) handleCwd(trimmed, userID string) string {
 		return fmt.Sprintf("Not a directory: %s", absPath)
 	}
 
-	// Update cwd on all running agents
+	// The shared agent always starts in its dedicated directory.
 	h.mu.RLock()
 	agents := make(map[string]agent.Agent, len(h.agents))
 	for name, ag := range h.agents {
-		agents[name] = ag
+		if name != defaultNonOwnerAgentName {
+			agents[name] = ag
+		}
 	}
 	h.mu.RUnlock()
 
@@ -2022,6 +2064,9 @@ func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, 
 	botID := client.BotID()
 	log.Printf("[handler] bot=%s received image from %s, downloading...", botID, msg.FromUserID)
 
+	ctx, stopFeedback := startTyping(ctx, client, msg.FromUserID, msg.ContextToken, typingRefreshInterval)
+	defer stopFeedback()
+
 	var data []byte
 	var err error
 	if img.URL != "" {
@@ -2055,56 +2100,47 @@ func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, 
 	wait, ok := h.tryBeginChat(chatKey(client, msg.FromUserID))
 	if !ok {
 		log.Printf("[handler] image handling is busy for %s, sending busy notice", msg.FromUserID)
+		finishProcessingNotice(ctx)
 		SendTextReply(ctx, client, msg.FromUserID, agentBusyReply(wait), msg.ContextToken, clientID)
 		return
 	}
 	defer h.endChat(chatKey(client, msg.FromUserID))
-
-	go func() {
-		if typingErr := SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken); typingErr != nil {
-			log.Printf("[handler] failed to send typing state: %v", typingErr)
-		}
-	}()
 
 	agentName, ag, selected := h.selectedAgent(msg.FromUserID)
 	if ag == nil && selected {
 		ag, err = h.getAgent(ctx, agentName)
 		if err != nil {
 			log.Printf("[handler] bot=%s selected agent %q not available for image from %s: %v", botID, agentName, msg.FromUserID, err)
+			finishProcessingNotice(ctx)
 			SendTextReply(ctx, client, msg.FromUserID, agentFailureReply(agentName, err), msg.ContextToken, clientID)
 			return
 		}
 	}
 	if ag == nil {
 		log.Printf("[handler] bot=%s no agent ready, sending recovery notice for image from %s", botID, msg.FromUserID)
+		finishProcessingNotice(ctx)
 		SendTextReply(ctx, client, msg.FromUserID, agentRecoveringReply(), msg.ContextToken, clientID)
 		return
-	}
-
-	// Same policy/persona setup chatWithAgent does for text turns — without
-	// this, a non-owner's first-ever message being an image would skip
-	// safe-mode/the sanitized persona entirely and reach the agent with the
-	// owner's real defaults (a real gap found 2026-07-24 while adding claude
-	// image support; see TestHandleImageMessageSetsPersonaOverrideBeforeChatWithImage).
-	if pa, ok := ag.(agent.PolicyAwareAgent); ok {
-		pa.SetConversationPolicy(msg.FromUserID, h.conversationPolicy(msg.FromUserID))
-	}
-	if pa, ok := ag.(agent.PersonaAwareAgent); ok {
-		pa.SetPersonaOverride(msg.FromUserID, h.personaOverrideForUser(msg.FromUserID))
 	}
 
 	var reply string
 	var elapsed time.Duration
 	if imgAgent, ok := ag.(agent.ImageChatAgent); ok {
+		if err := h.prepareConversation(ag, agentName, msg.FromUserID); err != nil {
+			log.Printf("[handler] refused image turn: %v", err)
+			finishProcessingNotice(ctx)
+			SendTextReply(ctx, client, msg.FromUserID, agentFailureReply(agentName, err), msg.ContextToken, clientID)
+			return
+		}
 		log.Printf("[handler] bot=%s sending image to agent via ChatWithImage for %s", botID, msg.FromUserID)
-		withTypingRefresh(ctx, client, msg.FromUserID, msg.ContextToken, func() {
-			reply, err = imgAgent.ChatWithImage(ctx, msg.FromUserID, "请识别并描述这张图片的内容。", &agent.ImageInput{
-				MimeType: mimeType,
-				Data:     data,
-			})
+		start := time.Now()
+		reply, err = imgAgent.ChatWithImage(ctx, msg.FromUserID, "请识别并描述这张图片的内容。", &agent.ImageInput{
+			MimeType: mimeType,
+			Data:     data,
 		})
+		elapsed = time.Since(start)
 	} else {
-		reply, elapsed, err = h.chatWithAgent(ctx, client, ag, msg.FromUserID, msg.ContextToken, "[用户发送了一张图片，但当前 agent 不支持图片处理]")
+		reply, elapsed, err = h.chatWithAgent(ctx, client, ag, agentName, msg.FromUserID, "[用户发送了一张图片，但当前 agent 不支持图片处理]")
 	}
 	if err != nil {
 		reply = agentFailureReply(agentName, err)
@@ -2136,18 +2172,19 @@ func (h *Handler) handleStoredMediaMessage(ctx context.Context, client *ilink.Cl
 	persistInboundMedia(botID, msg, kind, safeInboundMediaName(fileName, kind, contentType), path, int64(len(data)))
 
 	h.contextTokens.Store(msg.FromUserID, msg.ContextToken)
-	h.addPendingMedia(msg.FromUserID, pendingMedia{Kind: kind, Name: safeInboundMediaName(fileName, kind, contentType), Path: path})
+	h.addPendingMedia(client, msg.FromUserID, pendingMedia{Kind: kind, Name: safeInboundMediaName(fileName, kind, contentType), Path: path})
 	log.Printf("[handler] queued inbound %s from %s for next text instruction: %s", kind, msg.FromUserID, path)
 }
 
-func (h *Handler) addPendingMedia(userID string, media pendingMedia) {
-	value, _ := h.pendingMedia.LoadOrStore(userID, []pendingMedia{})
+func (h *Handler) addPendingMedia(client *ilink.Client, userID string, media pendingMedia) {
+	key := chatKey(client, userID)
+	value, _ := h.pendingMedia.LoadOrStore(key, []pendingMedia{})
 	items := append(value.([]pendingMedia), media)
-	h.pendingMedia.Store(userID, items)
+	h.pendingMedia.Store(key, items)
 }
 
-func (h *Handler) withPendingMediaContext(userID, text string) string {
-	value, ok := h.pendingMedia.LoadAndDelete(userID)
+func (h *Handler) withPendingMediaContext(client *ilink.Client, userID, text string, shared bool) string {
+	value, ok := h.pendingMedia.LoadAndDelete(chatKey(client, userID))
 	if !ok {
 		return text
 	}
@@ -2166,8 +2203,18 @@ func (h *Handler) withPendingMediaContext(userID, text string) string {
 			b.WriteString("：")
 			b.WriteString(item.Name)
 		}
+		path := item.Path
+		if shared {
+			var err error
+			path, err = stageSharedInbound(userID, item)
+			if err != nil {
+				log.Printf("[handler] stage shared inbound: %v", err)
+				b.WriteString("（无法放入当前工作目录）\n")
+				continue
+			}
+		}
 		b.WriteString("\n  本机路径：")
-		b.WriteString(item.Path)
+		b.WriteString(path)
 		b.WriteByte('\n')
 	}
 	return b.String()
@@ -2193,9 +2240,16 @@ func saveInboundMedia(dir, userID, kind, fileName string, data []byte, contentTy
 	}
 	ts := time.Now().Format("20060102-150405")
 	name := safeInboundMediaName(fileName, kind, contentType)
-	filePath := filepath.Join(dir, fmt.Sprintf("%s-%s-%s", ts, safeFileToken(userID), name))
-	if err := os.WriteFile(filePath, data, 0o644); err != nil {
+	file, err := os.CreateTemp(dir, fmt.Sprintf("%s-%s-*-%s", ts, safeFileToken(userID), name))
+	if err != nil {
 		return "", err
+	}
+	filePath := file.Name()
+	_, err = file.Write(data)
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		os.Remove(filePath)
+		return "", errors.Join(err, closeErr)
 	}
 	log.Printf("[handler] saved inbound %s from %s to %s (%d bytes)", kind, userID, filePath, len(data))
 	return filePath, nil

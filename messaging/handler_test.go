@@ -491,7 +491,7 @@ func (a *nonConfigurableAgent) SetCwd(string) {}
 
 func TestSetAgentModelConfigUpdatesRunningAgent(t *testing.T) {
 	h := newTestHandler()
-	fake := &recordingAgent{}
+	fake := newSharedTestAgent(t)
 	h.SetDefaultAgent("codex-shared", fake)
 
 	if err := h.SetAgentModelConfig("codex-shared", "gpt-5.1-mini", "low"); err != nil {
@@ -567,60 +567,26 @@ func TestClaudeImageGenerationRedirect(t *testing.T) {
 	}
 }
 
-func TestNudgeParamsForUsesShorterThresholdForImageGeneration(t *testing.T) {
+func TestDelayedNoticeForImageGeneration(t *testing.T) {
 	requests := []string{
 		"帮我生成一只银渐层小猫的图片",
 		"帮我设计一张美女在天安门跳舞的图片", // real production miss: "设计" wasn't in the verb list
 	}
 	for _, request := range requests {
 		text := processingNoticeFor(request)
-		if text != imageGenerationStillWorkingReply() {
+		if text != imageGenerationNotice {
 			t.Fatalf("processingNoticeFor(%q) = %q, want the image-generation notice", request, text)
 		}
 	}
 }
 
-func TestNudgeParamsForUsesGenericThresholdForOrdinaryMessages(t *testing.T) {
-	requests := []string{
-		"今天天气怎么样",
-		"帮我分析一下这句话什么意思", // 分析/整理/总结 alone must not trigger the long-running category
-		"帮我整理一下这几个字",
-		"帮我总结一下",
-	}
-	for _, request := range requests {
-		text := processingNoticeFor(request)
-		if text != stillWorkingReply() {
-			t.Fatalf("processingNoticeFor(%q) = %q, want the generic notice", request, text)
-		}
-	}
-}
-
-func TestNudgeParamsForUsesMiddleThresholdForOtherSlowRequests(t *testing.T) {
-	requests := []string{
-		"帮我联网搜索一下最新的行业政策",
-		"帮我搜索一下这个品牌的口碑",
-		"帮我写一份详细的运营方案",
-		"帮我生成一份报告",
-		"帮我做一份深度调研",
-	}
-	for _, request := range requests {
-		text := processingNoticeFor(request)
-		if text != longRunningStillWorkingReply() {
-			t.Fatalf("processingNoticeFor(%q) = %q, want the long-running notice", request, text)
-		}
-	}
-}
-
-func TestIsLikelyLongRunningRequestDoesNotMisfireOnQuickQuestions(t *testing.T) {
-	requests := []string{
-		"帮我分析一下这段话",
-		"帮我整理一下这个列表",
-		"帮我总结一下刚才说的",
-		"今天天气怎么样",
-	}
-	for _, request := range requests {
-		if isLikelyLongRunningRequest(request) {
-			t.Fatalf("isLikelyLongRunningRequest(%q) = true, want false for an ordinary quick question", request)
+func TestNoTextNoticeForNonGenerationRequests(t *testing.T) {
+	for _, request := range []string{
+		"今天天气怎么样", "帮我生成一份报告", "帮我联网搜索一下最新的行业政策",
+		"分析图片里的商品", "识别图片中的文字", "如何生成图片",
+	} {
+		if got := processingNoticeFor(request); got != "" {
+			t.Errorf("processingNoticeFor(%q) = %q, want no text notice", request, got)
 		}
 	}
 }
@@ -689,13 +655,14 @@ func TestDefaultInboundMediaDirByKind(t *testing.T) {
 func TestWithPendingMediaContextConsumesOnce(t *testing.T) {
 	h := newTestHandler()
 	userID := "abc@im.wechat"
-	h.addPendingMedia(userID, pendingMedia{
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "bot1@im.bot"})
+	h.addPendingMedia(client, userID, pendingMedia{
 		Kind: "file",
 		Name: "report.pdf",
 		Path: "/tmp/report.pdf",
 	})
 
-	first := h.withPendingMediaContext(userID, "总结这个文件")
+	first := h.withPendingMediaContext(client, userID, "总结这个文件", false)
 	if !strings.Contains(first, "总结这个文件") {
 		t.Fatalf("context lost original text: %q", first)
 	}
@@ -703,7 +670,7 @@ func TestWithPendingMediaContextConsumesOnce(t *testing.T) {
 		t.Fatalf("context missing media path: %q", first)
 	}
 
-	second := h.withPendingMediaContext(userID, "下一条")
+	second := h.withPendingMediaContext(client, userID, "下一条", false)
 	if second != "下一条" {
 		t.Fatalf("pending media should be consumed once, got %q", second)
 	}
@@ -745,7 +712,7 @@ func TestNonOwnerAgentSwitchPrefixIsPlainText(t *testing.T) {
 	defer srv.Close()
 
 	h := NewHandler(nil, nil)
-	fake := &recordingAgent{}
+	fake := newSharedTestAgent(t)
 	h.SetDefaultAgent("codex-shared", fake)
 
 	client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot1@im.bot", BaseURL: srv.URL})
@@ -765,7 +732,7 @@ func TestNonOwnerCwdIsPlainText(t *testing.T) {
 	defer srv.Close()
 
 	h := NewHandler(nil, nil)
-	fake := &recordingAgent{}
+	fake := newSharedTestAgent(t)
 	h.SetDefaultAgent("codex-shared", fake)
 	h.SetAgentWorkDirs(map[string]string{"codex": "/original/cwd"})
 
@@ -788,6 +755,9 @@ func TestOwnerCwdStillWorks(t *testing.T) {
 	h := NewHandler(nil, nil)
 	fake := &recordingAgent{}
 	h.SetDefaultAgent("codex", fake)
+	h.agents["codex-shared"] = &recordingAgent{}
+	sharedDir := t.TempDir()
+	h.SetAgentWorkDirs(map[string]string{"codex-shared": sharedDir})
 	dir := t.TempDir()
 
 	ownerID := config.OwnerUserIDs()[0]
@@ -801,6 +771,9 @@ func TestOwnerCwdStillWorks(t *testing.T) {
 		return h.agentWorkDirs["codex"] == dir
 	})
 	h.waitForIdle()
+	if got := h.agentWorkDirs["codex-shared"]; got != sharedDir {
+		t.Fatalf("owner /cwd changed the shared startup directory to %q", got)
+	}
 	if len(fake.callsSnapshot()) != 0 {
 		t.Fatalf("owner /cwd should not be forwarded to the agent, got %v", fake.callsSnapshot())
 	}
@@ -811,7 +784,7 @@ func TestQuotaExceededBlocksNonOwnerBeforeAgentCall(t *testing.T) {
 	defer srv.Close()
 
 	h := NewHandler(nil, nil)
-	fake := &recordingAgent{}
+	fake := newSharedTestAgent(t)
 	h.SetDefaultAgent("codex-shared", fake)
 	h.SetUserPermission("quota-test@im.wechat", config.UserPermission{Level: config.PermissionReadOnly, DailyLimit: 1})
 	// Plain text without a "/" or "@" prefix is subject to the consecutive-message
@@ -945,15 +918,16 @@ func TestUsageSnapshotTracksOwnerAsUnlimited(t *testing.T) {
 }
 
 func TestConversationPolicyOwnerVsNonOwner(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	h := newTestHandler()
 	ownerID := config.OwnerUserIDs()[0]
 
-	ownerPolicy := h.conversationPolicy(ownerID)
+	ownerPolicy := h.conversationPolicy(ownerID, "codex")
 	if ownerPolicy.Level != agent.SandboxFullAccess {
 		t.Fatalf("owner policy level = %v, want full_access", ownerPolicy.Level)
 	}
 
-	readOnly := h.conversationPolicy("stranger@im.wechat")
+	readOnly := h.conversationPolicy("stranger@im.wechat", "codex-shared")
 	if readOnly.Level != agent.SandboxReadOnly {
 		t.Fatalf("default non-owner policy level = %v, want read_only", readOnly.Level)
 	}
@@ -962,12 +936,30 @@ func TestConversationPolicyOwnerVsNonOwner(t *testing.T) {
 	}
 
 	h.SetUserPermission("upgraded@im.wechat", config.UserPermission{Level: config.PermissionWorkspaceWrite})
-	upgraded := h.conversationPolicy("upgraded@im.wechat")
+	upgraded := h.conversationPolicy("upgraded@im.wechat", "codex-shared")
 	if upgraded.Level != agent.SandboxWorkspaceWrite {
 		t.Fatalf("upgraded policy level = %v, want workspace_write", upgraded.Level)
 	}
 	if upgraded.Cwd == readOnly.Cwd {
 		t.Fatalf("different non-owner users must not share a sandbox directory")
+	}
+}
+
+func TestPermissionSnapshotAfterOwnerRotation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const former = "former-owner@im.wechat"
+	owner := config.OwnerUserIDs()[0]
+	h := NewHandler(nil, nil)
+	h.SetUserPermissions(map[string]config.UserPermission{
+		owner:  {Level: config.PermissionReadOnly},
+		former: {Level: config.PermissionReadOnly},
+	})
+	permissions := h.PermissionsSnapshot()
+	if len(permissions) != 1 || permissions[0].UserID != former {
+		t.Fatalf("unexpected non-owner entries: %d", len(permissions))
+	}
+	if h.conversationPolicy(owner, "codex").Level != agent.SandboxFullAccess || h.conversationPolicy(former, "codex-shared").Level != agent.SandboxReadOnly {
+		t.Fatal("unexpected permissions after rotation")
 	}
 }
 
@@ -1173,7 +1165,7 @@ func TestChatWithAgentInjectsPersonaOverrideForNonOwner(t *testing.T) {
 	h.SetPersonaDir(dir)
 	fake := &recordingAgent{}
 
-	if _, _, err := h.chatWithAgent(context.Background(), nil, fake, "non-owner-test@im.wechat", "", "hi"); err != nil {
+	if _, _, err := h.chatWithAgent(context.Background(), nil, fake, "claude", "non-owner-test@im.wechat", "hi"); err != nil {
 		t.Fatalf("chatWithAgent: %v", err)
 	}
 
@@ -1207,7 +1199,7 @@ func TestChatWithAgentGrantsFullToolAccessOnlyForOwner(t *testing.T) {
 	fake := &recordingAgent{}
 
 	ownerID := config.OwnerUserIDs()[0]
-	if _, _, err := h.chatWithAgent(context.Background(), nil, fake, ownerID, "", "hi"); err != nil {
+	if _, _, err := h.chatWithAgent(context.Background(), nil, fake, "claude", ownerID, "hi"); err != nil {
 		t.Fatalf("chatWithAgent: %v", err)
 	}
 
@@ -1223,6 +1215,84 @@ func TestChatWithAgentGrantsFullToolAccessOnlyForOwner(t *testing.T) {
 	}
 	if override.SystemPrompt != "" {
 		t.Fatalf("owner conversations must not get a SystemPrompt override, got %q", override.SystemPrompt)
+	}
+}
+
+type policyRecordingAgent struct {
+	recordingAgent
+	policy agent.ConversationPolicy
+}
+
+func (a *policyRecordingAgent) SetConversationPolicy(_ string, p agent.ConversationPolicy) {
+	a.mu.Lock()
+	a.policy = p
+	a.mu.Unlock()
+}
+
+func newSharedTestAgent(t *testing.T) *policyRecordingAgent {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	return &policyRecordingAgent{}
+}
+
+func TestSharedConversationRejectsUnavailablePolicyOrWorkspace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	h := newTestHandler()
+	if err := h.prepareConversation(&recordingAgent{}, "codex-shared", "user"); err == nil {
+		t.Fatal("shared agent was allowed to run without a policy interface")
+	}
+	peer := userSandboxDir("peer")
+	if err := os.Symlink(peer, filepath.Join(filepath.Dir(peer), sanitizeUserIDForPath("user"))); err != nil {
+		t.Fatal(err)
+	}
+	fake := &policyRecordingAgent{}
+	if _, _, err := h.chatWithAgent(context.Background(), nil, fake, "codex-shared", "user", "test"); err == nil || len(fake.callsSnapshot()) != 0 {
+		t.Fatalf("shared turn dispatched with redirected workspace: %v", err)
+	}
+}
+
+func TestOwnerNamedAndResetSharedUsePrivateReadOnlyWorkspace(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	id := config.OwnerUserIDs()[0]
+	srv, _ := newFakeIlinkServer(t)
+	defer srv.Close()
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "test@im.bot", BaseURL: srv.URL})
+	shared := &policyRecordingAgent{}
+	owner := &policyRecordingAgent{}
+	h := NewHandler(nil, nil)
+	h.SetDefaultAgent("codex", owner)
+	h.agents["codex-shared"] = shared
+	h.SetUserPermission(id, config.UserPermission{Level: config.PermissionWorkspaceWrite})
+	h.HandleMessage(context.Background(), client, newTestMessage(id, "/codex-shared test", 123))
+	h.waitForIdle()
+	wantDir := userSandboxDir(id)
+	if len(shared.callsSnapshot()) != 1 || shared.policy.Level != agent.SandboxReadOnly || shared.policy.Cwd != wantDir {
+		t.Fatalf("owner explicitly selected shared: %+v", shared.policy)
+	}
+	if override, ok := shared.personaOverrideFor(id); !ok || override.FullToolAccess || !override.SafeMode {
+		t.Fatalf("shared persona: %+v", override)
+	}
+	h.userAgents[id] = "codex-shared"
+	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte{0x89, 0x50, 0x4e, 0x47})
+	}))
+	defer imgServer.Close()
+	shared.policy = agent.ConversationPolicy{}
+	h.handleImageMessage(context.Background(), client, newTestMessage(id, "", 124), &ilink.ImageItem{URL: imgServer.URL})
+	calls := shared.callsSnapshot()
+	if len(calls) != 2 || !strings.HasPrefix(calls[1], "image:"+id+":") || shared.policy.Level != agent.SandboxReadOnly || shared.policy.Cwd != wantDir {
+		t.Fatalf("owner image on selected shared agent: %+v, %v", shared.policy, calls)
+	}
+	shared.policy = agent.ConversationPolicy{}
+	h.resetDefaultSession(context.Background(), id)
+	if shared.policy.Level != agent.SandboxReadOnly || shared.policy.Cwd != wantDir {
+		t.Fatalf("reset shared: %+v", shared.policy)
+	}
+	h.userAgents[id] = "codex"
+	h.resetDefaultSession(context.Background(), id)
+	if owner.policy.Level != agent.SandboxFullAccess {
+		t.Fatalf("reset owner codex: %+v", owner.policy)
 	}
 }
 
@@ -1251,7 +1321,7 @@ func TestHandleImageMessageSetsPersonaOverrideBeforeChatWithImage(t *testing.T) 
 
 	h := NewHandler(nil, nil)
 	h.SetPersonaDir(dir)
-	fake := &recordingAgent{}
+	fake := newSharedTestAgent(t)
 	h.SetDefaultAgent("codex-shared", fake)
 
 	client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot1@im.bot", BaseURL: srv.URL})
@@ -1319,7 +1389,7 @@ func TestNonOwnerCodexCommandResolvesToCodexSharedNotRealCodex(t *testing.T) {
 
 	h := NewHandler(nil, nil)
 	h.SetAllowNonOwnerAgentSwitch(true)
-	fakeShared := &recordingAgent{}
+	fakeShared := newSharedTestAgent(t)
 	fakeReal := &recordingAgent{}
 	h.SetDefaultAgent("codex-shared", fakeShared) // registers under h.agents["codex-shared"]
 	h.agents["codex"] = fakeReal                  // simulate the real owner-only codex agent also being registered
@@ -1344,7 +1414,7 @@ func TestNonOwnerBareCodexSwitchReplyDoesNotLeakInternalName(t *testing.T) {
 
 	h := NewHandler(nil, nil)
 	h.SetAllowNonOwnerAgentSwitch(true)
-	fakeShared := &recordingAgent{}
+	fakeShared := newSharedTestAgent(t)
 	h.SetDefaultAgent("codex-shared", fakeShared) // registers under h.agents["codex-shared"]
 
 	client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot1@im.bot", BaseURL: srv.URL})
@@ -1372,7 +1442,7 @@ func TestNonOwnerAgentSwitchDisabledByDefaultTreatsSlashCodexAsPlainText(t *test
 
 	h := NewHandler(nil, nil)
 	// AllowNonOwnerAgentSwitch left at its default (false).
-	fake := &recordingAgent{}
+	fake := newSharedTestAgent(t)
 	h.SetDefaultAgent("codex-shared", fake)
 
 	client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot1@im.bot", BaseURL: srv.URL})
@@ -1408,30 +1478,48 @@ func TestOwnerCodexCommandStillResolvesToRealCodex(t *testing.T) {
 	}
 }
 
-// TestAllowedAttachmentRootsIncludesPerAgentCodexHome guards against a real
-// production bug found via live smoke test: codex-shared's generated images
-// live under its own isolated CODEX_HOME (not the real OS home), so the
-// attachment allowlist must include that agent-specific root or every
-// generated image gets silently rejected as "outside allowed roots" even
-// though agent/acp_agent.go correctly found and reported the file.
-func TestAllowedAttachmentRootsIncludesPerAgentCodexHome(t *testing.T) {
+type threadImagesAgent struct {
+	recordingAgent
+	dirs map[string]string
+}
+
+func (a *threadImagesAgent) GeneratedImagesDir(user string) string { return a.dirs[user] }
+
+func TestSharedAttachmentRootsFollowUserAndThread(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	h := NewHandler(nil, nil)
-	isolatedHome := filepath.Join(t.TempDir(), "codex-shared-home")
-	h.SetAgentCodexHomes(map[string]string{"codex-shared": isolatedHome})
-
-	roots := h.allowedAttachmentRoots("codex-shared")
-
-	imageDir := filepath.Join(isolatedHome, "generated_images", "thread-1")
-	if err := os.MkdirAll(imageDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
+	sharedHome := filepath.Join(home, ".weclaw", "codex-shared-home")
+	h.SetAgentCodexHomes(map[string]string{"codex-shared": sharedHome})
+	ownDir := filepath.Join(sharedHome, "generated_images", "thread-one")
+	peerDir := filepath.Join(sharedHome, "generated_images", "thread-two")
+	ag := &threadImagesAgent{dirs: map[string]string{"user": ownDir, "peer": peerDir}}
+	h.SetDefaultAgent("codex-shared", ag)
+	allowedRoots := h.allowedAttachmentRoots("codex-shared", "user")
+	dirs := []string{userSandboxDir("user"), ownDir, userSandboxDir("peer"), peerDir, defaultAttachmentWorkspace(), defaultCodexGeneratedImagesRoot()}
+	for i, dir := range dirs {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "test.png")
+		if err := os.WriteFile(path, []byte("sample"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readSharedAttachment(path, allowedRoots)
+		if (err == nil) != (i < 2) {
+			t.Errorf("attachment in %s: %v", dir, err)
+		}
 	}
-	imagePath := filepath.Join(imageDir, "pic.png")
-	if err := os.WriteFile(imagePath, []byte("png"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
+	linked := filepath.Join(dirs[0], "link.png")
+	if err := os.Symlink(filepath.Join(peerDir, "test.png"), linked); err != nil {
+		t.Fatal(err)
 	}
-
-	if !isAllowedAttachmentPath(imagePath, roots) {
-		t.Fatalf("codex-shared's own generated image at %s must be allowed, roots=%v", imagePath, roots)
+	if _, err := readSharedAttachment(linked, allowedRoots); err == nil {
+		t.Fatal("followed a symlink to a peer's image")
+	}
+	h.SetDefaultAgent("codex-shared", &recordingAgent{})
+	if got := h.allowedAttachmentRoots("codex-shared", "user"); len(got) != 1 || got[0] != dirs[0] {
+		t.Fatalf("unbound thread roots: %v", got)
 	}
 }
 
@@ -1439,10 +1527,195 @@ func TestAllowedAttachmentRootsOmitsCodexHomeForAgentsWithoutOverride(t *testing
 	h := NewHandler(nil, nil)
 	h.SetAgentCodexHomes(map[string]string{"codex-shared": t.TempDir()})
 
-	roots := h.allowedAttachmentRoots("codex") // the real, owner-only agent has no override
+	roots := h.allowedAttachmentRoots("codex", "user") // the real, owner-only agent has no override
 	for _, root := range roots {
 		if strings.Contains(root, "codex-shared") {
 			t.Fatalf("real codex agent's allowed roots must not include codex-shared's home, got %v", roots)
 		}
+	}
+}
+
+func TestSharedReplyDoesNotFetchRemoteImageFromBridge(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	fetched := make(chan struct{}, 1)
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetched <- struct{}{}
+		http.Error(w, "no image", http.StatusNotFound)
+	}))
+	defer remote.Close()
+	srv, sent := newFakeIlinkServer(t)
+	defer srv.Close()
+	h := newTestHandler()
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "one@im.bot", BaseURL: srv.URL})
+	msg := newTestMessage("user", "", 1)
+	h.sendReplyWithMedia(context.Background(), client, msg, "codex-shared", "![preview]("+remote.URL+")", "test", 0)
+	if replies := sent.snapshot(); len(replies) != 1 || !strings.Contains(replies[0], remote.URL) {
+		t.Fatalf("missing remote link: %q", replies)
+	}
+	select {
+	case <-fetched:
+		t.Fatal("bridge fetched an image on behalf of a restricted user")
+	default:
+	}
+}
+
+type gatedReplyAgent struct {
+	recordingAgent
+	release <-chan struct{}
+}
+
+func (a *gatedReplyAgent) Chat(ctx context.Context, userID, message string) (string, error) {
+	select {
+	case <-a.release:
+		return a.recordingAgent.Chat(ctx, userID, message)
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func TestHandleMessageRefreshesTypingUntilFinalDeliveryReturns(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	events := make(chan string, 16)
+	releaseAgent := make(chan struct{})
+	releaseDelivery := make(chan struct{})
+	delivered := make(chan struct{})
+	markDelivered := sync.OnceFunc(func() { close(delivered) })
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ilink/bot/getconfig", func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(ilink.GetConfigResponse{TypingTicket: "test-ticket"})
+	})
+	mux.HandleFunc("/ilink/bot/sendtyping", func(w http.ResponseWriter, r *http.Request) {
+		var req ilink.SendTypingRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		event := fmt.Sprintf("typing:%d", req.Status)
+		if req.Status == ilink.TypingStatusCancel {
+			select {
+			case <-delivered:
+			default:
+				event = "typing:pause"
+			}
+		}
+		events <- event
+		json.NewEncoder(w).Encode(ilink.SendTypingResponse{})
+	})
+	mux.HandleFunc("/ilink/bot/sendmessage", func(w http.ResponseWriter, r *http.Request) {
+		var req ilink.SendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if len(req.Msg.ItemList) != 1 || req.Msg.ItemList[0].TextItem == nil {
+			t.Error("expected one text item")
+			return
+		}
+		events <- "text:" + req.Msg.ItemList[0].TextItem.Text
+		select {
+		case <-releaseDelivery:
+			if err := json.NewEncoder(w).Encode(ilink.SendMessageResponse{}); err != nil {
+				t.Error(err)
+				return
+			}
+			markDelivered()
+		case <-r.Context().Done():
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "local-bot", BaseURL: srv.URL})
+	h := newTestHandler()
+	h.SetDefaultAgent("codex", &gatedReplyAgent{release: releaseAgent})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*typingRefreshInterval)
+	defer func() {
+		cancel()
+		h.waitForIdle()
+	}()
+	// Even a turn already past the image notice deadline stays text-free until the answer.
+	ctx = withProcessingReceivedAt(ctx, time.Now().Add(-time.Minute))
+	msg := newTestMessage(config.OwnerUserIDs()[0], "/codex ping", 1)
+	msg.ContextToken = "local-context"
+	h.HandleMessage(ctx, client, msg)
+
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case got := <-events:
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %q", want)
+		}
+	}
+	expect("typing:1")
+	close(releaseAgent)
+	expect("text:ok")
+	expect("typing:pause")
+	expect("typing:1") // resume while still waiting for the delivery confirmation
+	close(releaseDelivery)
+	expect("typing:2")
+	h.waitForIdle()
+	if len(events) != 0 {
+		t.Fatalf("unexpected event after delivery: %s", <-events)
+	}
+}
+
+func TestHandleMessageSlowImageGenerationSendsOneNoticeFromOriginalReceipt(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	server := newFeedbackServer(t, false)
+	release := make(chan struct{})
+	h := newTestHandler()
+	h.SetDefaultAgent("codex", &gatedReplyAgent{release: release})
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer func() {
+		cancel()
+		h.waitForIdle()
+	}()
+	ctx = withProcessingReceivedAt(ctx, time.Now().Add(-processingNoticeDelay))
+	msg := newTestMessage(config.OwnerUserIDs()[0], "/codex 帮我生成一张香水海报", 1)
+	msg.ContextToken = "local-context"
+	h.HandleMessage(ctx, server.client, msg)
+	if notice := feedbackEvent(t, server.texts); notice.text != imageGenerationNotice {
+		t.Fatalf("got %q, want one processing notice", notice.text)
+	}
+	close(release)
+	h.waitForIdle()
+	if reply := feedbackEvent(t, server.texts); reply.text != "ok" || len(server.texts) != 0 {
+		t.Fatalf("unexpected final reply or extra processing notice: %q", reply.text)
+	}
+}
+
+func TestHandleMessageStartsTypingWhileOrdinaryTextAwaitsMerge(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	server := newFeedbackServer(t, false)
+	h := newTestHandler()
+	model := &recordingAgent{}
+	h.SetDefaultAgent("codex", model)
+	if err := h.SetMergeSettings(MergeSettings{IdleDelay: 5 * time.Second, MaxWait: 5 * time.Second, MaxMessages: 2, MaxChars: 200}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		h.waitForIdle()
+	}()
+	owner := config.OwnerUserIDs()[0]
+	first := newTestMessage(owner, "第一行", 1)
+	first.ContextToken = "test-context"
+	h.HandleMessage(ctx, server.client, first)
+	if request := feedbackEvent(t, server.typing); request.Status != ilink.TypingStatusTyping {
+		t.Fatalf("first typing status = %d", request.Status)
+	}
+	if len(model.callsSnapshot()) != 0 {
+		t.Fatal("typing only started after the model received the merged message")
+	}
+	second := newTestMessage(owner, "第二行", 2)
+	second.ContextToken = "test-context"
+	h.HandleMessage(ctx, server.client, second) // reaching MaxMessages releases the merge
+	h.waitForIdle()
+	if replies := model.callsSnapshot(); len(replies) != 1 || replies[0] != "第一行\n第二行" {
+		t.Fatalf("model received %q, want one merged message", replies)
 	}
 }

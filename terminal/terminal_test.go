@@ -5,14 +5,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/fastclaw-ai/weclaw/config"
 )
 
 const (
-	testOwnerID    = "o9cq80ykt-8P0b7crARaJZtX1T9g@im.wechat"
 	testNonOwnerID = "other-user@im.wechat"
 	testBotID      = "bot-1@im.bot"
 )
@@ -133,6 +135,7 @@ func TestCheckDangerousCommand(t *testing.T) {
 }
 
 func TestManagerOwnerOnlyAndLifecycle(t *testing.T) {
+	testOwnerID := config.OwnerUserIDs()[0]
 	bridge := &fakeBridge{
 		sessions: []SessionInfo{
 			{Index: 1, SessionID: "uuid-1", Name: "zsh", Path: "/tmp", JobName: "zsh"},
@@ -224,6 +227,46 @@ func TestManagerOwnerOnlyAndLifecycle(t *testing.T) {
 	now = now.Add(31 * time.Minute)
 	if mgr.InTerminalMode(testBotID, testOwnerID) {
 		t.Fatal("expected idle timeout to exit terminal mode")
+	}
+}
+
+func TestManagerReloadDropsFormerOwnerBinding(t *testing.T) {
+	const formerOwnerID = "former-owner@im.wechat"
+	now := time.Now()
+	currentOwnerID := config.OwnerUserIDs()[0]
+	saved := map[string]Binding{
+		bindingKey(testBotID, currentOwnerID): {BotID: testBotID, UserID: currentOwnerID, SessionID: "current-session", LastActivity: now},
+		bindingKey(testBotID, formerOwnerID): {
+			BotID: testBotID, UserID: formerOwnerID, SessionID: "former-session", LastActivity: now,
+			PendingConfirm: &PendingConfirm{SessionID: "former-session", Command: "echo fixture", ExpiresAt: now.Add(time.Hour)},
+		},
+	}
+	data, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	bridge := &fakeBridge{}
+	mgr := NewManager(bridge, path)
+	if !mgr.InTerminalMode(testBotID, currentOwnerID) || len(mgr.bindings) != 1 {
+		t.Fatal("reloading bindings must preserve only the current owner's session")
+	}
+	if mgr.InTerminalMode(testBotID, formerOwnerID) || mgr.HasPendingConfirm(testBotID, formerOwnerID) {
+		t.Fatal("former owner retained terminal mode or a pending confirmation")
+	}
+	if _, _, ok := mgr.LookupBoundOwner("former-session"); ok {
+		t.Fatal("terminal callbacks can still target the former owner's session")
+	}
+	ctx := context.Background()
+	if result, err := mgr.SendInput(ctx, testBotID, formerOwnerID, "echo fixture", true); err == nil || result.Sent {
+		t.Fatal("former owner could send terminal input")
+	}
+	if executed, _, err := mgr.ResolveConfirm(ctx, testBotID, formerOwnerID, "确认"); err == nil || executed || len(bridge.sentTexts) != 0 {
+		t.Fatal("a former-owner command reached the terminal bridge")
 	}
 }
 

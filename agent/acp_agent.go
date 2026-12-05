@@ -28,6 +28,7 @@ type ACPAgent struct {
 	cwd                  string
 	env                  map[string]string
 	protocol             string // "legacy_acp" or "codex_app_server"
+	restrictToWorkspace  bool
 
 	mu            sync.Mutex
 	cmd           *exec.Cmd
@@ -65,6 +66,7 @@ type ACPAgentConfig struct {
 	SystemPrompt         string
 	Cwd                  string            // working directory
 	Env                  map[string]string // extra environment variables
+	RestrictToWorkspace  bool              // require a named permission profile scoped to the conversation's cwd
 }
 
 // --- JSON-RPC types ---
@@ -158,18 +160,11 @@ type permissionOption struct {
 
 // Codex app-server protocol constants and types.
 const (
-	protocolLegacyACP      = "legacy_acp"
-	protocolCodexAppServer = "codex_app_server"
+	protocolLegacyACP           = "legacy_acp"
+	protocolCodexAppServer      = "codex_app_server"
+	SharedReadOnlyProfile       = "weclaw-read-only"
+	SharedWorkspaceWriteProfile = "weclaw-workspace-write"
 )
-
-type codexTurnStartParams struct {
-	ThreadID       string           `json:"threadId"`
-	ApprovalPolicy string           `json:"approvalPolicy,omitempty"`
-	Input          []codexUserInput `json:"input"`
-	SandboxPolicy  interface{}      `json:"sandboxPolicy,omitempty"`
-	Model          string           `json:"model,omitempty"`
-	Cwd            string           `json:"cwd,omitempty"`
-}
 
 type codexUserInput struct {
 	Type         string        `json:"type"`
@@ -217,6 +212,7 @@ func NewACPAgent(cfg ACPAgentConfig) *ACPAgent {
 		cwd:                  cfg.Cwd,
 		env:                  cfg.Env,
 		protocol:             protocol,
+		restrictToWorkspace:  cfg.RestrictToWorkspace,
 		sessions:             make(map[string]string),
 		sessionOwners:        make(map[string]string),
 		threads:              make(map[string]string),
@@ -230,6 +226,12 @@ func NewACPAgent(cfg ACPAgentConfig) *ACPAgent {
 
 // Start launches the claude-agent-acp subprocess and initializes the connection.
 func (a *ACPAgent) Start(ctx context.Context) error {
+	if a.restrictToWorkspace && a.protocol != protocolCodexAppServer {
+		return fmt.Errorf("workspace permission profiles require codex app-server")
+	}
+	if a.restrictToWorkspace && !filepath.IsAbs(a.env["CODEX_HOME"]) {
+		return fmt.Errorf("shared Codex requires an explicit absolute CODEX_HOME")
+	}
 	a.mu.Lock()
 	if a.started {
 		a.mu.Unlock()
@@ -239,7 +241,11 @@ func (a *ACPAgent) Start(ctx context.Context) error {
 	a.cmd = exec.CommandContext(ctx, a.command, a.args...)
 	a.cmd.Dir = a.cwd
 	if len(a.env) > 0 {
-		cmdEnv, err := mergeEnv(os.Environ(), a.env)
+		base := os.Environ()
+		if a.restrictToWorkspace {
+			base = sharedCodexParentEnv(base)
+		}
+		cmdEnv, err := mergeEnv(base, a.env)
 		if err != nil {
 			a.mu.Unlock()
 			return fmt.Errorf("build acp env: %w", err)
@@ -288,9 +294,13 @@ func (a *ACPAgent) Start(ctx context.Context) error {
 	log.Printf("[acp] sending initialize handshake (pid=%d, protocol=%s)...", pid, a.protocol)
 	var result json.RawMessage
 	if a.protocol == protocolCodexAppServer {
-		result, err = a.rpc(initCtx, "initialize", map[string]interface{}{
+		params := map[string]interface{}{
 			"clientInfo": map[string]string{"name": "weclaw", "version": "0.3.0"},
-		})
+		}
+		if a.restrictToWorkspace {
+			params["capabilities"] = map[string]bool{"experimentalApi": true}
+		}
+		result, err = a.rpc(initCtx, "initialize", params)
 		if err == nil {
 			// codex app-server expects an "initialized" notification after initialize response
 			err = a.notify("initialized", nil)
@@ -326,6 +336,23 @@ func (a *ACPAgent) Start(ctx context.Context) error {
 	return nil
 }
 
+// The shared app-server uses its own HOME and credentials. Inherit only
+// the host settings needed to find its tools, format text and reach its proxy.
+func sharedCodexParentEnv(base []string) []string {
+	var allowed []string
+	for _, entry := range base {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "PATH", "TMPDIR", "LANG", "LANGUAGE", "LC_ALL", "LC_COLLATE", "LC_CTYPE",
+			"LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME",
+			"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+			"http_proxy", "https_proxy", "no_proxy", "all_proxy":
+			allowed = append(allowed, entry)
+		}
+	}
+	return allowed
+}
+
 // Stop terminates the subprocess.
 func (a *ACPAgent) Stop() {
 	a.mu.Lock()
@@ -356,11 +383,22 @@ func (a *ACPAgent) codexHome() string {
 	if home := a.env["CODEX_HOME"]; home != "" {
 		return home
 	}
+	if a.restrictToWorkspace {
+		return ""
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
 	return filepath.Join(home, ".codex")
+}
+
+// GeneratedImagesDir returns only the active conversation thread's image directory.
+func (a *ACPAgent) GeneratedImagesDir(conversationID string) string {
+	a.mu.Lock()
+	threadID := a.threads[conversationID]
+	a.mu.Unlock()
+	return codexThreadImagesDir(a.codexHome(), threadID)
 }
 
 // SetConversationPolicy records the sandbox tier for one conversationID.
@@ -468,6 +506,9 @@ func codexSandboxParams(policy ConversationPolicy, agentCwd string) (sandboxMode
 // ResetSession clears the existing session for the given conversationID and
 // immediately creates a new one, returning the new session ID.
 func (a *ACPAgent) ResetSession(ctx context.Context, conversationID string) (string, error) {
+	if a.restrictToWorkspace && a.protocol != protocolCodexAppServer {
+		return "", fmt.Errorf("workspace permission profiles require codex app-server")
+	}
 	if a.protocol == protocolCodexAppServer {
 		a.mu.Lock()
 		delete(a.threads, conversationID)
@@ -763,32 +804,75 @@ func (a *ACPAgent) getOrCreateSession(ctx context.Context, conversationID string
 
 // --- Codex app-server protocol ---
 
-func (a *ACPAgent) getOrCreateThread(ctx context.Context, conversationID string) (string, bool, error) {
-	a.mu.Lock()
-	tid, exists := a.threads[conversationID]
-	a.mu.Unlock()
-
-	if exists {
-		return tid, false, nil
-	}
-
-	a.mu.Lock()
-	policy := a.effectivePolicyLocked(conversationID)
-	override := a.personas[conversationID]
-	agentCwd := a.cwd
-	a.mu.Unlock()
-	sandboxMode, _, cwd := codexSandboxParams(policy, agentCwd)
-
-	params := map[string]interface{}{
-		"approvalPolicy": "never",
-		"cwd":            cwd,
-		"sandbox":        sandboxMode,
-	}
+// codexStartParamsLocked builds the common thread/start and turn/start fields.
+// Shared agents must have an explicit conversation workspace, including on cached turns.
+func (a *ACPAgent) codexStartParamsLocked(conversationID string, turn bool) (map[string]interface{}, error) {
+	params := map[string]interface{}{"approvalPolicy": "never"}
 	if a.model != "" {
 		params["model"] = a.model
 	}
-	if a.modelReasoningEffort != "" {
-		params["config"] = map[string]interface{}{"model_reasoning_effort": a.modelReasoningEffort}
+	if a.restrictToWorkspace {
+		policy := a.policies[conversationID]
+		dir, err := sharedCodexWorkspace(policy.Cwd)
+		if err != nil {
+			return nil, err
+		}
+		switch policy.Level {
+		case SandboxReadOnly:
+			params["permissions"] = SharedReadOnlyProfile
+		case SandboxWorkspaceWrite:
+			params["permissions"] = SharedWorkspaceWriteProfile
+		default:
+			return nil, fmt.Errorf("unsupported shared Codex permission level %q", policy.Level)
+		}
+		params["cwd"] = dir
+		params["runtimeWorkspaceRoots"] = []string{dir}
+		return params, nil
+	}
+
+	mode, sandboxPolicy, cwd := codexSandboxParams(a.effectivePolicyLocked(conversationID), a.cwd)
+	params["cwd"] = cwd
+	if turn {
+		params["sandboxPolicy"] = sandboxPolicy
+	} else {
+		params["sandbox"] = mode
+	}
+	return params, nil
+}
+
+func sharedCodexWorkspace(dir string) (string, error) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || filepath.Dir(dir) == dir {
+		return "", fmt.Errorf("shared Codex requires an absolute conversation workspace")
+	}
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return "", fmt.Errorf("inspect shared Codex workspace: %w", err)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("shared Codex workspace and its parent must be directories, not links")
+		}
+	}
+	return filepath.EvalSymlinks(dir)
+}
+
+func (a *ACPAgent) getOrCreateThread(ctx context.Context, conversationID string) (string, bool, error) {
+	a.mu.Lock()
+	if tid, exists := a.threads[conversationID]; exists {
+		a.mu.Unlock()
+		return tid, false, nil
+	}
+	params, err := a.codexStartParamsLocked(conversationID, false)
+	if err != nil {
+		a.mu.Unlock()
+		return "", false, err
+	}
+	policy := a.policies[conversationID]
+	override := a.personas[conversationID]
+	model, effort := a.model, a.modelReasoningEffort
+	a.mu.Unlock()
+	if effort != "" {
+		params["config"] = map[string]interface{}{"model_reasoning_effort": effort}
 	}
 	if override.SystemPrompt != "" {
 		params["baseInstructions"] = override.SystemPrompt
@@ -809,12 +893,40 @@ func (a *ACPAgent) getOrCreateThread(ctx context.Context, conversationID string)
 	if threadResult.Thread.ID == "" {
 		return "", false, fmt.Errorf("thread/start returned empty thread id")
 	}
+	if a.restrictToWorkspace {
+		if err := confirmSharedCodexThread(result, params); err != nil {
+			return "", false, err
+		}
+	}
 
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.restrictToWorkspace && (!policiesEqual(policy, a.policies[conversationID]) ||
+		override != a.personas[conversationID] || model != a.model || effort != a.modelReasoningEffort) {
+		return "", false, fmt.Errorf("shared Codex conversation settings changed while starting thread")
+	}
 	a.threads[conversationID] = threadResult.Thread.ID
-	a.mu.Unlock()
 
 	return threadResult.Thread.ID, true, nil
+}
+
+func confirmSharedCodexThread(result json.RawMessage, requested map[string]interface{}) error {
+	var actual struct {
+		ActivePermissionProfile struct {
+			ID string `json:"id"`
+		} `json:"activePermissionProfile"`
+		ApprovalPolicy        string   `json:"approvalPolicy"`
+		Cwd                   string   `json:"cwd"`
+		RuntimeWorkspaceRoots []string `json:"runtimeWorkspaceRoots"`
+	}
+	if err := json.Unmarshal(result, &actual); err != nil {
+		return fmt.Errorf("parse thread/start permissions: %w", err)
+	}
+	if actual.ActivePermissionProfile.ID != requested["permissions"] || actual.ApprovalPolicy != "never" ||
+		actual.Cwd != requested["cwd"] || len(actual.RuntimeWorkspaceRoots) != 1 || actual.RuntimeWorkspaceRoots[0] != actual.Cwd {
+		return fmt.Errorf("thread/start did not confirm the shared Codex permission profile, workspace and approval policy")
+	}
+	return nil
 }
 
 func (a *ACPAgent) chatCodexAppServer(ctx context.Context, conversationID string, message string) (string, error) {
@@ -858,21 +970,21 @@ func (a *ACPAgent) chatCodexAppServerWithInput(ctx context.Context, conversation
 	}()
 
 	a.mu.Lock()
-	policy := a.effectivePolicyLocked(conversationID)
-	agentCwd := a.cwd
+	if a.restrictToWorkspace && a.threads[conversationID] != threadID {
+		a.mu.Unlock()
+		return "", fmt.Errorf("shared Codex conversation settings changed before starting turn")
+	}
+	params, err := a.codexStartParamsLocked(conversationID, true)
 	a.mu.Unlock()
-	_, sandboxPolicy, turnCwd := codexSandboxParams(policy, agentCwd)
+	if err != nil {
+		return "", err
+	}
+	params["threadId"] = threadID
+	params["input"] = input
 
 	// Start turn (call returns quickly with turn info, actual content comes via events)
 	go func() {
-		_, err := a.rpc(ctx, "turn/start", codexTurnStartParams{
-			ThreadID:       threadID,
-			ApprovalPolicy: "never",
-			Input:          input,
-			SandboxPolicy:  sandboxPolicy,
-			Model:          a.model,
-			Cwd:            turnCwd,
-		})
+		_, err := a.rpc(ctx, "turn/start", params)
 		if err != nil {
 			// If call itself fails, signal via turn channel
 			turnCh <- &codexTurnEvent{Kind: "error", Text: err.Error()}
@@ -934,10 +1046,10 @@ func appendNewCodexGeneratedImages(reply, home, threadID string, existing map[st
 }
 
 func codexGeneratedImagePaths(home, threadID string) []string {
-	if threadID == "" || home == "" {
+	root := codexThreadImagesDir(home, threadID)
+	if root == "" {
 		return nil
 	}
-	root := filepath.Join(home, "generated_images", threadID)
 	var paths []string
 	if err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -952,6 +1064,14 @@ func codexGeneratedImagePaths(home, threadID string) []string {
 	}
 	sort.Strings(paths)
 	return paths
+}
+
+func codexThreadImagesDir(home, threadID string) string {
+	if !filepath.IsAbs(home) || !filepath.IsLocal(threadID) || threadID == "." ||
+		filepath.Base(threadID) != threadID || strings.ContainsAny(threadID, "\\\x00") {
+		return ""
+	}
+	return filepath.Join(home, "generated_images", threadID)
 }
 
 func isCodexGeneratedImagePath(path string) bool {
@@ -1161,25 +1281,7 @@ func (a *ACPAgent) handleCodexDelta(params json.RawMessage) {
 		return
 	}
 
-	// Find the turn channel by thread ID — we need to match against stored threads
-	a.notifyMu.Lock()
-	ch, ok := a.turnCh[key]
-	if !ok {
-		// Try matching by iterating all turn channels (codex uses conversationId, not threadId)
-		for _, c := range a.turnCh {
-			ch = c
-			ok = true
-			break
-		}
-	}
-	a.notifyMu.Unlock()
-
-	if ok {
-		select {
-		case ch <- &codexTurnEvent{Delta: delta}:
-		default:
-		}
-	}
+	a.dispatchToTurnCh(key, &codexTurnEvent{Delta: delta})
 }
 
 // handleCodexItemDelta handles "item/agentMessage/delta" events.
@@ -1248,8 +1350,8 @@ func (a *ACPAgent) handleCodexTurnEvent(method string, params json.RawMessage) {
 func (a *ACPAgent) dispatchToTurnCh(threadID string, evt *codexTurnEvent) {
 	a.notifyMu.Lock()
 	ch, ok := a.turnCh[threadID]
-	if !ok {
-		// Fallback: try any active turn channel
+	if !ok && !a.restrictToWorkspace {
+		// Preserve the legacy fallback only for agents outside the shared workspace boundary.
 		for _, c := range a.turnCh {
 			ch = c
 			ok = true

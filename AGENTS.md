@@ -16,6 +16,14 @@
 
 运行改动所在包的 go test，再用 `make deploy` 构建到本项目 bin/weclaw（/opt/homebrew/bin/weclaw 的实际软链接目标）并重启。不得手动 `go build` 后只 `weclaw restart` 一次：本机无签名证书，二进制为 ad-hoc 签名，每次重编译签名指纹都会变，launchd 首次拉起会因 macOS 启动约束被杀（日志 `OS_REASON_CODESIGNING | Launch Constraint Violation`），约 10 秒后 BTM 重新登记（`invalidateLaunchItem`）才能启动；`make deploy` 会检查并补拉。2026-10-22 两次部署因此中断 bridge。全量测试存在历史失败时如实报告。不得放宽 owner/非 owner 隔离。模型设置分别允许 codex（owner）、codex-shared（非 owner）和 claude（共用）。
 
+## 共享 Codex 权限
+
+普通用户的 codex-shared 使用独立 CODEX_HOME、用户工作目录和显式权限策略。只读档仅允许读取该用户工作目录及工具运行所需的基础文件，可写档只增加该用户工作目录的写权限。策略缺失、不受支持或生效结果不符时，拒绝该次调用。通过临时样本验证可读范围和写入边界后，再用已授权账号在微信验收。 共享实例用独立 HOME 发现技能，禁用个人连接器。codex-shared-home/bootstrap 是进程启动用的空目录。共享来件副本放在用户工作目录的 .weclaw-inbound 下，按现有媒体保留期清理。
+
+## 本机管理员
+
+每个构建只接受一个完整的微信用户 ID。config/owner_id.default 保存仓库默认值，当前工作区可用不进 Git 的 config/owner_id.local 覆盖。本机覆盖仅在编译时生效，修改后按项目流程验证和部署。分发使用干净检出构建。本机身份不通过微信、运行时配置或管理 API 设置。
+
 ## 版本
 
 版本唯一事实源为 VERSION，格式为主版本.次版本.修订号；构建用 -ldflags 写入 cmd.Version，CLI --version 展示。此前构建只标 dev，本次建立首个可追踪版本 1.0.0。

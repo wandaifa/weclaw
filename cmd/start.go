@@ -729,9 +729,21 @@ func createAgentByName(ctx context.Context, cfg *config.Config, name string) age
 		return nil
 	}
 
+	restricted := name == "codex-shared"
+	if restricted {
+		sharedHome := filepath.Join(weclawDir(), "codex-shared-home")
+		var err error
+		agCfg, err = sharedCodexConfig(agCfg, sharedHome)
+		if err != nil {
+			log.Printf("[agent] cannot start isolated codex-shared: %v", err)
+			return nil
+		}
+	}
+
 	switch agCfg.Type {
 	case "acp":
 		ag := agent.NewACPAgent(agent.ACPAgentConfig{
+			RestrictToWorkspace:  restricted,
 			Command:              agCfg.Command,
 			Args:                 agCfg.Args,
 			Cwd:                  agCfg.Cwd,
