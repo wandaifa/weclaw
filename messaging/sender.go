@@ -272,7 +272,7 @@ func SendTextReply(ctx context.Context, client *ilink.Client, toUserID, text, co
 		if index > 0 {
 			chunkClientID = NewClientID()
 		}
-		req := &ilink.SendMessageRequest{Msg: ilink.SendMsg{FromUserID: client.BotID(), ToUserID: toUserID, ClientID: chunkClientID, MessageType: ilink.MessageTypeBot, MessageState: ilink.MessageStateFinish, ItemList: []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: chunk}}}, ContextToken: contextToken}, BaseInfo: ilink.BaseInfo{}}
+		req := &ilink.SendMessageRequest{Msg: ilink.SendMsg{FromUserID: "", ToUserID: toUserID, ClientID: chunkClientID, MessageType: ilink.MessageTypeBot, MessageState: ilink.MessageStateFinish, ItemList: []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: chunk}}}, ContextToken: contextToken}, BaseInfo: ilink.BaseInfo{}}
 		resp, err := client.SendMessage(ctx, req)
 		if err != nil {
 			return fmt.Errorf("send message: %w", err)

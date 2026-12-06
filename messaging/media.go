@@ -138,7 +138,7 @@ func sendMediaData(ctx context.Context, client *ilink.Client, toUserID, fileName
 
 	req := &ilink.SendMessageRequest{
 		Msg: ilink.SendMsg{
-			FromUserID:   client.BotID(),
+			FromUserID:   "",
 			ToUserID:     toUserID,
 			ClientID:     NewClientID(),
 			MessageType:  ilink.MessageTypeBot,
