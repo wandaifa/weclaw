@@ -2,37 +2,196 @@ package ilink
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 )
 
 const (
-	qrCodeURL       = "https://ilinkai.weixin.qq.com/ilink/bot/get_bot_qrcode?bot_type=3"
-	qrStatusURL     = "https://ilinkai.weixin.qq.com/ilink/bot/get_qrcode_status?qrcode="
-	statusWait      = "wait"
-	statusScanned   = "scaned"
-	statusConfirmed = "confirmed"
-	statusExpired   = "expired"
+	qrCodePath                = "/ilink/bot/get_bot_qrcode?bot_type=3"
+	qrStatusPath              = "/ilink/bot/get_qrcode_status?qrcode="
+	statusWait                = "wait"
+	statusScanned             = "scaned"
+	statusConfirmed           = "confirmed"
+	statusExpired             = "expired"
+	statusScanedRedirect      = "scaned_but_redirect"
+	statusNeedVerifyCode      = "need_verifycode"
+	statusConfirmedNeedVerify = "confirmed_but_need_verifycode"
+	statusVerifyCodeBlocked   = "verify_code_blocked"
+	statusBindedRedirect      = "binded_redirect"
 )
+
+var (
+	// ErrAlreadyConnected indicates the scanned bot is already bound to this host.
+	ErrAlreadyConnected = errors.New("bot is already connected")
+	// ErrVerifyCodeBlocked indicates too many failed PIN verification attempts.
+	ErrVerifyCodeBlocked = errors.New("verification code blocked")
+	// ErrQRExpired indicates the login QR code expired before confirmation.
+	ErrQRExpired = errors.New("QR code expired")
+)
+
+// QRLoginOptions configures QR code creation for WeChat login.
+type QRLoginOptions struct {
+	BaseURL     string
+	VerifyPin   bool
+	LocalTokens []string // nil => auto-load up to 10 newest tokens from ~/.weclaw/accounts
+	HTTPClient  *http.Client
+}
+
+// PollQROptions configures QR login status polling.
+type PollQROptions struct {
+	BaseURL          string
+	HTTPClient       *http.Client
+	OnStatus         func(status string)
+	PromptVerifyCode func(ctx context.Context, isRetry bool) (string, error)
+}
+
+// StatusNeedsVerifyCode reports whether the QR status asks for a phone PIN code.
+func StatusNeedsVerifyCode(status string) bool {
+	return strings.Contains(status, "need_verifycode")
+}
 
 // FetchQRCode retrieves a new QR code for login.
 func FetchQRCode(ctx context.Context) (*QRCodeResponse, error) {
+	return FetchQRCodeWithOptions(ctx, QRLoginOptions{})
+}
+
+type qrCodeRequest struct {
+	LocalTokenList      []string `json:"local_token_list"`
+	BotSpamBusinessData string   `json:"bot_spam_business_data,omitempty"`
+}
+
+// FetchQRCodeWithOptions retrieves a new QR code using the v2/v3 POST protocol.
+func FetchQRCodeWithOptions(ctx context.Context, opts QRLoginOptions) (*QRCodeResponse, error) {
 	c := NewUnauthenticatedClient()
+	if opts.HTTPClient != nil {
+		c.httpClient = opts.HTTPClient
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = defaultBaseURL
+	}
+
+	tokens := opts.LocalTokens
+	if tokens == nil {
+		tokens = loadLocalBotTokens(10)
+	} else {
+		copied := make([]string, 0, len(tokens))
+		for _, tok := range tokens {
+			if t := strings.TrimSpace(tok); t != "" {
+				copied = append(copied, t)
+			}
+		}
+		tokens = copied
+	}
+	if tokens == nil {
+		tokens = []string{}
+	}
+
+	reqBody := qrCodeRequest{
+		LocalTokenList: tokens,
+	}
+	if opts.VerifyPin {
+		reqBody.BotSpamBusinessData = encodeVerifyPinBusinessData()
+	}
+
 	var resp QRCodeResponse
-	if err := c.doGet(ctx, qrCodeURL, &resp); err != nil {
+	if err := c.doPostURL(ctx, baseURL+qrCodePath, qrCodePath, reqBody, &resp); err != nil {
 		return nil, fmt.Errorf("fetch QR code: %w", err)
 	}
 	return &resp, nil
 }
 
+func encodeVerifyPinBusinessData() string {
+	payload, _ := json.Marshal(struct {
+		VerifyPin int `json:"verify_pin"`
+	}{VerifyPin: 1})
+	return base64.StdEncoding.EncodeToString(payload)
+}
+
+func loadLocalBotTokens(limit int) []string {
+	if limit <= 0 {
+		return []string{}
+	}
+	dir, err := AccountsDir()
+	if err != nil {
+		return []string{}
+	}
+	return loadLocalBotTokensAt(dir, limit)
+}
+
+func loadLocalBotTokensAt(dir string, limit int) []string {
+	if limit <= 0 {
+		return []string{}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return []string{}
+	}
+	type tokenEntry struct {
+		token   string
+		modTime time.Time
+	}
+	var found []tokenEntry
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		info, infoErr := e.Info()
+		if infoErr != nil {
+			continue
+		}
+		data, readErr := os.ReadFile(filepath.Join(dir, e.Name()))
+		if readErr != nil {
+			continue
+		}
+		var creds Credentials
+		if json.Unmarshal(data, &creds) == nil {
+			if tok := strings.TrimSpace(creds.BotToken); tok != "" {
+				found = append(found, tokenEntry{token: tok, modTime: info.ModTime()})
+			}
+		}
+	}
+	sort.Slice(found, func(i, j int) bool {
+		return found[i].modTime.After(found[j].modTime)
+	})
+	if len(found) > limit {
+		found = found[:limit]
+	}
+	tokens := make([]string, 0, len(found))
+	for _, item := range found {
+		tokens = append(tokens, item.token)
+	}
+	return tokens
+}
+
 // PollQRStatus polls for QR code scan status until confirmed or expired.
 // It calls onStatus for each status change so the caller can display progress.
 func PollQRStatus(ctx context.Context, qrcode string, onStatus func(status string)) (*Credentials, error) {
+	return PollQRStatusWithOptions(ctx, qrcode, PollQROptions{OnStatus: onStatus})
+}
+
+// PollQRStatusWithOptions polls QR scan status, supporting IDC redirects,
+// phone PIN verification, and already-connected notifications.
+func PollQRStatusWithOptions(ctx context.Context, qrcode string, opts PollQROptions) (*Credentials, error) {
 	c := NewUnauthenticatedClient()
-	url := qrStatusURL + qrcode
+	if opts.HTTPClient != nil {
+		c.httpClient = opts.HTTPClient
+	}
+	currentBaseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if currentBaseURL == "" {
+		currentBaseURL = defaultBaseURL
+	}
+
+	var pendingVerifyCode string
 
 	for {
 		select {
@@ -41,9 +200,14 @@ func PollQRStatus(ctx context.Context, qrcode string, onStatus func(status strin
 		default:
 		}
 
+		pollURL := currentBaseURL + qrStatusPath + url.QueryEscape(qrcode)
+		if pendingVerifyCode != "" {
+			pollURL += "&verify_code=" + url.QueryEscape(pendingVerifyCode)
+		}
+
 		pollCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
 		var resp QRStatusResponse
-		err := c.doGet(pollCtx, url, &resp)
+		err := c.doGet(pollCtx, pollURL, &resp)
 		cancel()
 
 		if err != nil {
@@ -54,12 +218,27 @@ func PollQRStatus(ctx context.Context, qrcode string, onStatus func(status strin
 			continue
 		}
 
-		if onStatus != nil {
-			onStatus(resp.Status)
+		if opts.OnStatus != nil {
+			opts.OnStatus(resp.Status)
+		}
+
+		if StatusNeedsVerifyCode(resp.Status) {
+			if opts.PromptVerifyCode == nil {
+				return nil, fmt.Errorf("verification code required (status=%s) but no input handler available", resp.Status)
+			}
+			code, promptErr := opts.PromptVerifyCode(ctx, pendingVerifyCode != "")
+			if promptErr != nil {
+				return nil, promptErr
+			}
+			pendingVerifyCode = strings.TrimSpace(code)
+			continue
 		}
 
 		switch resp.Status {
 		case statusConfirmed:
+			if resp.ILinkBotID == "" {
+				return nil, fmt.Errorf("login confirmed but server omitted ilink_bot_id")
+			}
 			creds := &Credentials{
 				BotToken:    resp.BotToken,
 				ILinkBotID:  resp.ILinkBotID,
@@ -68,13 +247,31 @@ func PollQRStatus(ctx context.Context, qrcode string, onStatus func(status strin
 			}
 			return creds, nil
 		case statusExpired:
-			return nil, fmt.Errorf("QR code expired")
-		case statusWait, statusScanned:
+			return nil, ErrQRExpired
+		case statusVerifyCodeBlocked:
+			return nil, ErrVerifyCodeBlocked
+		case statusBindedRedirect:
+			return nil, ErrAlreadyConnected
+		case statusScanedRedirect:
+			if host, ok := sanitizeRedirectHost(resp.RedirectHost); ok {
+				currentBaseURL = "https://" + host
+			}
+		case statusScanned:
+			pendingVerifyCode = ""
+		case statusWait:
 			// Continue polling
 		default:
 			// Unknown status, continue
 		}
 	}
+}
+
+func sanitizeRedirectHost(raw string) (string, bool) {
+	host := strings.TrimSpace(raw)
+	if host == "" || strings.ContainsAny(host, "/?#@ \t\r\n") || strings.Contains(host, "://") {
+		return "", false
+	}
+	return host, true
 }
 
 // AccountsDir returns the directory where account credentials are stored.

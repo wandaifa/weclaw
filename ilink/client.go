@@ -10,13 +10,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
 const (
-	defaultBaseURL  = "https://ilinkai.weixin.qq.com"
-	longPollTimeout = 35 * time.Second
-	sendTimeout     = 15 * time.Second
+	defaultBaseURL     = "https://ilinkai.weixin.qq.com"
+	longPollTimeout    = 35 * time.Second
+	minLongPollTimeout = 5 * time.Second
+	maxLongPollTimeout = 120 * time.Second
+	sendTimeout        = 15 * time.Second
 )
 
 // Client is an iLink HTTP API client.
@@ -80,12 +83,26 @@ func SelectClient(clients []*Client, botID string) (*Client, error) {
 
 // GetUpdates performs a long-poll for new messages.
 func (c *Client) GetUpdates(ctx context.Context, buf string) (*GetUpdatesResponse, error) {
+	return c.GetUpdatesWithTimeout(ctx, buf, longPollTimeout)
+}
+
+// GetUpdatesWithTimeout performs a long-poll for new messages using the
+// server-suggested timeout clamped to a safe range.
+func (c *Client) GetUpdatesWithTimeout(ctx context.Context, buf string, timeout time.Duration) (*GetUpdatesResponse, error) {
+	if timeout <= 0 {
+		timeout = longPollTimeout
+	} else if timeout < minLongPollTimeout {
+		timeout = minLongPollTimeout
+	} else if timeout > maxLongPollTimeout {
+		timeout = maxLongPollTimeout
+	}
+
 	reqBody := GetUpdatesRequest{
 		GetUpdatesBuf: buf,
 		BaseInfo:      BaseInfo{},
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, longPollTimeout+5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, timeout+5*time.Second)
 	defer cancel()
 
 	var resp GetUpdatesResponse
@@ -159,18 +176,52 @@ func (c *Client) GetUploadURL(ctx context.Context, req *GetUploadURLRequest) (*G
 	return &resp, nil
 }
 
+// NotifyStart informs the iLink server that this bot monitor has started.
+func (c *Client) NotifyStart(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	var resp NotifyResponse
+	if err := c.doPost(ctx, "/ilink/bot/msg/notifystart", NotifyRequest{}, &resp); err != nil {
+		return err
+	}
+	if resp.Ret != 0 {
+		return fmt.Errorf("notifystart failed: ret=%d errmsg=%s", resp.Ret, resp.ErrMsg)
+	}
+	return nil
+}
+
+// NotifyStop informs the iLink server that this bot monitor is stopping.
+func (c *Client) NotifyStop(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	var resp NotifyResponse
+	if err := c.doPost(ctx, "/ilink/bot/msg/notifystop", NotifyRequest{}, &resp); err != nil {
+		return err
+	}
+	if resp.Ret != 0 {
+		return fmt.Errorf("notifystop failed: ret=%d errmsg=%s", resp.Ret, resp.ErrMsg)
+	}
+	return nil
+}
+
 // BaseURL returns the base URL for CDN operations.
 func (c *Client) BaseURL() string {
 	return c.baseURL
 }
 
 func (c *Client) doPost(ctx context.Context, path string, body interface{}, result interface{}) error {
+	return c.doPostURL(ctx, c.baseURL+path, path, body, result)
+}
+
+func (c *Client) doPostURL(ctx context.Context, fullURL, logPath string, body interface{}, result interface{}) error {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("marshal request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
 	}
@@ -190,8 +241,11 @@ func (c *Client) doPost(ctx context.Context, path string, body interface{}, resu
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
+	if len(bytes.TrimSpace(respBody)) == 0 {
+		return fmt.Errorf("empty response body from %s (HTTP 200)", logPath)
+	}
 
-	if path == "/ilink/bot/getupdates" {
+	if logPath == "/ilink/bot/getupdates" {
 		logRawQuoteProbe(c.botID, respBody)
 	}
 
@@ -232,7 +286,9 @@ func (c *Client) doGet(ctx context.Context, url string, result interface{}) erro
 func (c *Client) setHeaders(req *http.Request) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("AuthorizationType", "ilink_bot_token")
-	req.Header.Set("Authorization", "Bearer "+c.botToken)
+	if token := strings.TrimSpace(c.botToken); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("X-WECHAT-UIN", c.wechatUIN)
 	setAppHeaders(req)
 }

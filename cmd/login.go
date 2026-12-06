@@ -15,10 +15,14 @@ import (
 
 	"github.com/fastclaw-ai/weclaw/api"
 	"github.com/fastclaw-ai/weclaw/config"
+	"github.com/fastclaw-ai/weclaw/ilink"
 	"github.com/spf13/cobra"
 )
 
+var loginVerifyPin bool
+
 func init() {
+	loginCmd.Flags().BoolVar(&loginVerifyPin, "verify-pin", false, "Request phone PIN verification during QR binding")
 	rootCmd.AddCommand(loginCmd)
 }
 
@@ -29,7 +33,11 @@ var loginCmd = &cobra.Command{
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
 
-		creds, err := doLogin(ctx)
+		verifyPin := resolveLoginVerifyPin(loginVerifyPin)
+		creds, err := doLoginWithOptions(ctx, verifyPin)
+		if errors.Is(err, ilink.ErrAlreadyConnected) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}

@@ -39,11 +39,12 @@ type QRCodeResponse struct {
 
 // QRStatusResponse is the response from get_qrcode_status.
 type QRStatusResponse struct {
-	Status     string `json:"status"`
-	BotToken   string `json:"bot_token"`
-	ILinkBotID string `json:"ilink_bot_id"`
-	BaseURL    string `json:"baseurl"`
-	ILinkUserID string `json:"ilink_user_id"`
+	Status       string `json:"status"`
+	BotToken     string `json:"bot_token"`
+	ILinkBotID   string `json:"ilink_bot_id"`
+	BaseURL      string `json:"baseurl"`
+	ILinkUserID  string `json:"ilink_user_id"`
+	RedirectHost string `json:"redirect_host,omitempty"`
 }
 
 // Credentials stores login session data.
@@ -181,8 +182,9 @@ type TextItem struct {
 // MediaInfo holds CDN media reference for uploaded files.
 type MediaInfo struct {
 	EncryptQueryParam string `json:"encrypt_query_param"`
-	AESKey            string `json:"aes_key"`    // base64-encoded
+	AESKey            string `json:"aes_key"`      // base64-encoded
 	EncryptType       int    `json:"encrypt_type"` // 1 = AES-128-ECB
+	FullURL           string `json:"full_url,omitempty"`
 }
 
 // VoiceItem holds voice content.
@@ -200,6 +202,7 @@ type VoiceItem struct {
 type ImageItem struct {
 	URL     string     `json:"url,omitempty"`
 	Media   *MediaInfo `json:"media,omitempty"`
+	AESKey  string     `json:"aeskey,omitempty"`   // raw 16-byte AES key as hex string
 	MidSize int        `json:"mid_size,omitempty"` // ciphertext size
 }
 
@@ -270,6 +273,17 @@ type SendTypingRequest struct {
 
 // SendTypingResponse is the response from sendtyping.
 type SendTypingResponse struct {
+	Ret    int    `json:"ret"`
+	ErrMsg string `json:"errmsg,omitempty"`
+}
+
+// NotifyRequest is the body for notifystart and notifystop.
+type NotifyRequest struct {
+	BaseInfo BaseInfo `json:"base_info"`
+}
+
+// NotifyResponse is the response from notifystart and notifystop.
+type NotifyResponse struct {
 	Ret    int    `json:"ret"`
 	ErrMsg string `json:"errmsg,omitempty"`
 }

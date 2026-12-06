@@ -1,9 +1,16 @@
 package ilink
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -140,4 +147,142 @@ func TestLoadDeletedAccountsAtHandlesMissingDir(t *testing.T) {
 	if records != nil {
 		t.Fatalf("records = %+v, want nil for a directory that was never created", records)
 	}
+}
+
+func TestFetchQRCodeWithOptionsPostsTokensAndVerifyPin(t *testing.T) {
+	var seenMethod, seenPath, seenBody string
+	var seenAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenMethod = r.Method
+		seenPath = r.URL.RequestURI()
+		seenAuth = r.Header.Get("Authorization")
+		b, _ := io.ReadAll(r.Body)
+		seenBody = string(b)
+		w.Write([]byte(`{"qrcode":"qr-1","qrcode_img_content":"https://example.com/qr"}`))
+	}))
+	defer srv.Close()
+
+	resp, err := FetchQRCodeWithOptions(context.Background(), QRLoginOptions{
+		BaseURL:     srv.URL,
+		VerifyPin:   true,
+		LocalTokens: []string{"tok-a", "tok-b"},
+	})
+	if err != nil {
+		t.Fatalf("FetchQRCodeWithOptions: %v", err)
+	}
+	if resp.QRCode != "qr-1" {
+		t.Fatalf("QRCode = %q, want qr-1", resp.QRCode)
+	}
+	if seenMethod != http.MethodPost || seenPath != "/ilink/bot/get_bot_qrcode?bot_type=3" {
+		t.Fatalf("request = %s %s", seenMethod, seenPath)
+	}
+	if seenAuth != "" {
+		t.Fatalf("unexpected Authorization header on unauthenticated request: %q", seenAuth)
+	}
+	var payload qrCodeRequest
+	if err := json.Unmarshal([]byte(seenBody), &payload); err != nil {
+		t.Fatalf("unmarshal body: %v (%s)", err, seenBody)
+	}
+	if !reflect.DeepEqual(payload.LocalTokenList, []string{"tok-a", "tok-b"}) {
+		t.Fatalf("local_token_list = %#v", payload.LocalTokenList)
+	}
+	rawBiz, err := base64.StdEncoding.DecodeString(payload.BotSpamBusinessData)
+	if err != nil || string(rawBiz) != `{"verify_pin":1}` {
+		t.Fatalf("bot_spam_business_data = %q (decoded %q, err %v)", payload.BotSpamBusinessData, rawBiz, err)
+	}
+}
+
+func TestPollQRStatusWithOptionsVerifyCodeAndRedirect(t *testing.T) {
+	var redirectCalls int
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectCalls++
+		verifyCode := r.URL.Query().Get("verify_code")
+		switch {
+		case redirectCalls == 1:
+			w.Write([]byte(`{"status":"need_verifycode"}`))
+		case redirectCalls == 2 && verifyCode == "1234":
+			w.Write([]byte(`{"status":"confirmed_but_need_verifycode"}`))
+		case redirectCalls == 3 && verifyCode == "5678":
+			w.Write([]byte(`{"status":"confirmed","bot_token":"bt","ilink_bot_id":"bot@im.bot","ilink_user_id":"owner@im.wechat","baseurl":"https://example.com"}`))
+		default:
+			t.Fatalf("unexpected redirect poll #%d verify_code=%q", redirectCalls, verifyCode)
+		}
+	}))
+	defer redirectSrv.Close()
+
+	// Point primary server's redirect_host at our local test server by rewriting transport.
+	redirectHost := strings.TrimPrefix(redirectSrv.URL, "http://")
+	primaryCalls := 0
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls++
+		json.NewEncoder(w).Encode(QRStatusResponse{
+			Status:       "scaned_but_redirect",
+			RedirectHost: redirectHost,
+		})
+	}))
+	defer primarySrv.Close()
+
+	httpClient := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			clone := req.Clone(req.Context())
+			if clone.URL.Scheme == "https" && clone.URL.Host == redirectHost {
+				clone.URL.Scheme = "http"
+			}
+			return http.DefaultTransport.RoundTrip(clone)
+		}),
+	}
+
+	var retries []bool
+	creds, err := PollQRStatusWithOptions(context.Background(), "qr-code", PollQROptions{
+		BaseURL:    primarySrv.URL,
+		HTTPClient: httpClient,
+		PromptVerifyCode: func(_ context.Context, isRetry bool) (string, error) {
+			retries = append(retries, isRetry)
+			if !isRetry {
+				return "1234", nil
+			}
+			return "5678", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("PollQRStatusWithOptions: %v", err)
+	}
+	if primaryCalls != 1 || redirectCalls != 3 {
+		t.Fatalf("calls = primary:%d redirect:%d, want 1 and 3", primaryCalls, redirectCalls)
+	}
+	if !reflect.DeepEqual(retries, []bool{false, true}) {
+		t.Fatalf("retries = %v, want [false true]", retries)
+	}
+	if creds.ILinkBotID != "bot@im.bot" || creds.BotToken != "bt" {
+		t.Fatalf("creds = %+v", creds)
+	}
+}
+
+func TestPollQRStatusWithOptionsTerminalStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		want   error
+	}{
+		{status: "binded_redirect", want: ErrAlreadyConnected},
+		{status: "verify_code_blocked", want: ErrVerifyCodeBlocked},
+		{status: "expired", want: ErrQRExpired},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				json.NewEncoder(w).Encode(QRStatusResponse{Status: tc.status})
+			}))
+			defer srv.Close()
+
+			_, err := PollQRStatusWithOptions(context.Background(), "qr", PollQROptions{BaseURL: srv.URL})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got err=%v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -794,15 +795,90 @@ func createAgentByName(ctx context.Context, cfg *config.Config, name string) age
 
 // doLogin runs the interactive QR login flow and returns credentials.
 func doLogin(ctx context.Context) (*ilink.Credentials, error) {
-	fmt.Println("Fetching QR code...")
-	qr, err := ilink.FetchQRCode(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch QR code: %w", err)
-	}
+	return doLoginWithOptions(ctx, resolveLoginVerifyPin(false))
+}
 
+func resolveLoginVerifyPin(flag bool) bool {
+	if flag {
+		return true
+	}
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("WECLAW_VERIFY_PIN")))
+	return v == "1" || v == "true"
+}
+
+func doLoginWithOptions(ctx context.Context, verifyPin bool) (*ilink.Credentials, error) {
+	const maxQRRefreshCount = 3
+
+	for attempt := 1; attempt <= maxQRRefreshCount; attempt++ {
+		if attempt == 1 {
+			fmt.Println("Fetching QR code...")
+		} else {
+			fmt.Printf("\nRefreshing QR code (%d/%d)...\n", attempt, maxQRRefreshCount)
+		}
+		qr, err := ilink.FetchQRCodeWithOptions(ctx, ilink.QRLoginOptions{
+			VerifyPin: verifyPin,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch QR code: %w", err)
+		}
+
+		displayLoginQR(qr.QRCodeImgContent)
+
+		lastStatus := ""
+		creds, err := ilink.PollQRStatusWithOptions(ctx, qr.QRCode, ilink.PollQROptions{
+			OnStatus: func(status string) {
+				if status == lastStatus {
+					return
+				}
+				lastStatus = status
+				switch status {
+				case "scaned", "scaned_but_redirect":
+					fmt.Println("QR code scanned! Please confirm on your phone.")
+				case "confirmed":
+					fmt.Println("Login confirmed!")
+				case "expired":
+					fmt.Println("QR code expired.")
+				case "verify_code_blocked":
+					fmt.Println("Too many incorrect PIN attempts.")
+				case "binded_redirect":
+					fmt.Println("This bot is already connected to WeClaw; keeping existing credentials.")
+				}
+			},
+			PromptVerifyCode: promptLoginVerifyCode,
+		})
+		if err == nil {
+			if err := ilink.SaveCredentials(creds); err != nil {
+				return nil, fmt.Errorf("failed to save credentials: %w", err)
+			}
+			if err := ilink.MarkLoginWelcomePending(creds.ILinkBotID, creds.ILinkUserID); err != nil {
+				log.Printf("Failed to prepare login welcome for %s: %v", creds.ILinkBotID, err)
+			} else {
+				fmt.Println("Welcome message will be sent after your first message to the bot.")
+			}
+
+			dir, _ := ilink.CredentialsPath()
+			fmt.Printf("\nLogin successful! Credentials saved to %s\n", dir)
+			fmt.Printf("Bot ID: %s\n\n", creds.ILinkBotID)
+			return creds, nil
+		}
+		if errors.Is(err, ilink.ErrAlreadyConnected) {
+			return nil, err
+		}
+		if errors.Is(err, ilink.ErrQRExpired) || errors.Is(err, ilink.ErrVerifyCodeBlocked) {
+			if attempt < maxQRRefreshCount {
+				continue
+			}
+			return nil, fmt.Errorf("login stopped after %d QR attempts: %w", maxQRRefreshCount, err)
+		}
+		return nil, err
+	}
+	return nil, fmt.Errorf("QR login failed")
+}
+
+func displayLoginQR(qrContent string) {
 	fmt.Println("\nScan this QR code with WeChat:")
 	fmt.Println()
-	qrterminal.GenerateWithConfig(qr.QRCodeImgContent, qrterminal.Config{
+	qrterminal.GenerateWithConfig(qrContent, qrterminal.Config{
 		Level:          qrterminal.L,
 		Writer:         os.Stdout,
 		HalfBlocks:     true,
@@ -812,40 +888,51 @@ func doLogin(ctx context.Context) (*ilink.Credentials, error) {
 		BlackWhiteChar: qrterminal.BLACK_WHITE,
 		QuietZone:      1,
 	})
-	fmt.Printf("\nQR URL: %s\n", qr.QRCodeImgContent)
+	fmt.Printf("\nQR URL: %s\n", qrContent)
 	fmt.Println("\nWaiting for scan...")
+}
 
-	lastStatus := ""
-	creds, err := ilink.PollQRStatus(ctx, qr.QRCode, func(status string) {
-		if status != lastStatus {
-			lastStatus = status
-			switch status {
-			case "scaned":
-				fmt.Println("QR code scanned! Please confirm on your phone.")
-			case "confirmed":
-				fmt.Println("Login confirmed!")
-			case "expired":
-				fmt.Println("QR code expired.")
+func promptLoginVerifyCode(ctx context.Context, isRetry bool) (string, error) {
+	if isRetry {
+		fmt.Print("数字不匹配，请重新输入：")
+	} else {
+		fmt.Print("输入手机微信显示的数字，以继续连接：")
+	}
+	type lineResult struct {
+		line string
+		err  error
+	}
+	ch := make(chan lineResult, 1)
+	go func() {
+		var buf strings.Builder
+		b := make([]byte, 1)
+		for {
+			n, err := os.Stdin.Read(b)
+			if n > 0 {
+				if b[0] == '\n' {
+					ch <- lineResult{line: strings.TrimSpace(buf.String())}
+					return
+				}
+				if b[0] != '\r' {
+					buf.WriteByte(b[0])
+				}
+			}
+			if err != nil {
+				if buf.Len() > 0 {
+					ch <- lineResult{line: strings.TrimSpace(buf.String())}
+					return
+				}
+				ch <- lineResult{err: err}
+				return
 			}
 		}
-	})
-	if err != nil {
-		return nil, err
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		return res.line, res.err
 	}
-
-	if err := ilink.SaveCredentials(creds); err != nil {
-		return nil, fmt.Errorf("failed to save credentials: %w", err)
-	}
-	if err := ilink.MarkLoginWelcomePending(creds.ILinkBotID, creds.ILinkUserID); err != nil {
-		log.Printf("Failed to prepare login welcome for %s: %v", creds.ILinkBotID, err)
-	} else {
-		fmt.Println("Welcome message will be sent after your first message to the bot.")
-	}
-
-	dir, _ := ilink.CredentialsPath()
-	fmt.Printf("\nLogin successful! Credentials saved to %s\n", dir)
-	fmt.Printf("Bot ID: %s\n\n", creds.ILinkBotID)
-	return creds, nil
 }
 
 // --- Daemon mode ---
