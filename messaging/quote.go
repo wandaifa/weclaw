@@ -9,7 +9,6 @@ import (
 	"log"
 	"strings"
 	"time"
-	"unicode/utf16"
 
 	"github.com/fastclaw-ai/weclaw/ilink"
 )
@@ -28,13 +27,13 @@ type quoteRef struct {
 }
 
 // partialQuote is ref_msg.partial_text, sent when the user quotes only part of
-// a message. It carries offsets, the first/last characters and an MD5 of the
-// selection, never the selected text itself.
+// a message. The indexes count occurrences of the start/end markers, not
+// character offsets. The MD5 identifies the selected text.
 type partialQuote struct {
 	Start      string `json:"start"`
 	End        string `json:"end"`
-	StartIndex int    `json:"startindex"`
-	EndIndex   int    `json:"endindex"`
+	StartIndex *int   `json:"startindex"`
+	EndIndex   *int   `json:"endindex"`
 	MD5        string `json:"quotemd5"`
 }
 
@@ -120,41 +119,52 @@ func resolveQuoteText(ctx context.Context, botID, userID string, ref *quoteRef) 
 	return "", "none"
 }
 
-// slicePartialQuote cuts the selected part out of full. The server's index unit
-// is not documented, so rune, UTF-16 and byte offsets are each tried with an
-// exclusive and an inclusive end. A candidate is accepted only if it matches
-// quotemd5 (or, without a digest, the first/last characters); otherwise ok is
-// false and the caller keeps the full text rather than guess.
-func slicePartialQuote(full string, p *partialQuote) (text, unit string, ok bool) {
-	if p == nil || p.StartIndex < 0 || p.EndIndex < p.StartIndex {
+// slicePartialQuote follows openclaw-weixin 2.4.10 messaging/partial-quote.ts:
+// indexes are zero-based occurrence counts of the start/end markers. The end
+// count is tried globally and relative to just after the start marker; MD5
+// disambiguates them. Without a digest, prefer the global interpretation.
+func slicePartialQuote(full string, p *partialQuote) (text, mode string, ok bool) {
+	if p == nil || full == "" || p.Start == "" || p.End == "" ||
+		p.StartIndex == nil || p.EndIndex == nil || *p.StartIndex < 0 || *p.EndIndex < 0 {
 		return "", "", false
 	}
-	runes := []rune(full)
-	units16 := utf16.Encode(runes)
-	slicers := []struct {
-		name  string
-		n     int
-		slice func(i, j int) string
-	}{
-		{"rune", len(runes), func(i, j int) string { return string(runes[i:j]) }},
-		{"utf16", len(units16), func(i, j int) string { return string(utf16.Decode(units16[i:j])) }},
-		{"byte", len(full), func(i, j int) string { return full[i:j] }},
+	start := nthQuoteMarker(full, p.Start, *p.StartIndex, 0)
+	if start < 0 {
+		return "", "", false
 	}
-	for _, s := range slicers {
-		for _, end := range []struct {
-			suffix string
-			j      int
-		}{{"", p.EndIndex}, {"+incl", p.EndIndex + 1}} {
-			if end.j > s.n || end.j <= p.StartIndex {
-				continue
-			}
-			sub := s.slice(p.StartIndex, end.j)
-			if partialMatches(sub, p) {
-				return sub, s.name + end.suffix, true
-			}
+	for _, candidate := range []struct {
+		mode string
+		from int
+	}{
+		{"occurrence-global", 0},
+		{"occurrence-relative", start + len(p.Start)},
+	} {
+		end := nthQuoteMarker(full, p.End, *p.EndIndex, candidate.from)
+		if end < start {
+			continue
+		}
+		sub := full[start : end+len(p.End)]
+		if partialMatches(sub, p) {
+			return sub, candidate.mode, true
 		}
 	}
 	return "", "", false
+}
+
+// nthQuoteMarker finds a zero-based, non-overlapping occurrence of marker.
+func nthQuoteMarker(full, marker string, occurrence, from int) int {
+	for i := 0; i <= occurrence; i++ {
+		offset := strings.Index(full[from:], marker)
+		if offset < 0 {
+			return -1
+		}
+		from += offset
+		if i == occurrence {
+			return from
+		}
+		from += len(marker)
+	}
+	return -1
 }
 
 func partialMatches(sub string, p *partialQuote) bool {
@@ -162,7 +172,7 @@ func partialMatches(sub string, p *partialQuote) bool {
 		sum := md5.Sum([]byte(sub))
 		return strings.EqualFold(hex.EncodeToString(sum[:]), p.MD5)
 	}
-	return p.Start != "" && p.End != "" && strings.HasPrefix(sub, p.Start) && strings.HasSuffix(sub, p.End)
+	return true
 }
 
 func truncateQuote(text string) string {

@@ -191,6 +191,10 @@ func (c *Client) doPost(ctx context.Context, path string, body interface{}, resu
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
 
+	if path == "/ilink/bot/getupdates" {
+		logRawQuoteProbe(c.botID, respBody)
+	}
+
 	if err := json.Unmarshal(respBody, result); err != nil {
 		return fmt.Errorf("unmarshal response: %w", err)
 	}

@@ -142,37 +142,81 @@ func md5Hex(s string) string {
 }
 
 func TestSlicePartialQuote(t *testing.T) {
-	full := "第一条消息：我今天要测试不分文字引用功能。😀我今天要测试"
-	sel := "不分文字引用功能。😀我今天要测试"
-	runeStart := len([]rune("第一条消息：我今天要测试"))
-	runeEnd := len([]rune(full))
 	cases := []struct {
-		name     string
-		p        partialQuote
-		wantUnit string
+		name, full, raw, want, mode string
 	}{
-		{"rune exclusive", partialQuote{StartIndex: runeStart, EndIndex: runeEnd, MD5: md5Hex(sel)}, "rune"},
-		{"rune inclusive", partialQuote{StartIndex: runeStart, EndIndex: runeEnd - 1, MD5: md5Hex(sel)}, "rune+incl"},
-		// The emoji is two UTF-16 units, so only the utf16 slicer lands on the same text.
-		{"utf16", partialQuote{StartIndex: runeStart, EndIndex: runeEnd + 1, MD5: md5Hex(sel)}, "utf16"},
-		{"byte", partialQuote{StartIndex: len("第一条消息：我今天要测试"), EndIndex: len(full), MD5: md5Hex(sel)}, "byte"},
-		{"no digest uses first/last chars", partialQuote{StartIndex: runeStart, EndIndex: runeEnd, Start: "不", End: "试"}, "rune"},
+		{
+			name: "occurrences rather than character offsets",
+			full: "1. 第一段。\n\n2. 这里是选中的内容。\n\n3. 第三段。",
+			raw:  `{"start":"2","end":"。","startindex":0,"endindex":1,"quotemd5":"` + md5Hex("2. 这里是选中的内容。") + `"}`,
+			want: "2. 这里是选中的内容。", mode: "occurrence-global",
+		},
+		{
+			name: "repeated markers and emoji",
+			full: "。甲开头。乙开头😀结尾。丙。",
+			raw:  `{"start":"开头","end":"。","startindex":1,"endindex":2,"quotemd5":"` + md5Hex("开头😀结尾。") + `"}`,
+			want: "开头😀结尾。", mode: "occurrence-global",
+		},
+		{
+			name: "relative end occurrence can be less than start occurrence",
+			full: "。甲开头。乙开头😀结尾。丙。",
+			raw:  `{"start":"开头","end":"。","startindex":1,"endindex":0,"quotemd5":"` + md5Hex("开头😀结尾。") + `"}`,
+			want: "开头😀结尾。", mode: "occurrence-relative",
+		},
+		{
+			name: "digest disambiguates two valid end positions",
+			full: "前。甲始中。尾。后。",
+			raw:  `{"start":"始","end":"。","startindex":0,"endindex":1,"quotemd5":"` + strings.ToUpper(md5Hex("始中。尾。")) + `"}`,
+			want: "始中。尾。", mode: "occurrence-relative",
+		},
+		{
+			name: "without digest prefer global end",
+			full: "前。甲始中。尾。后。",
+			raw:  `{"start":"始","end":"。","startindex":0,"endindex":1}`,
+			want: "始中。", mode: "occurrence-global",
+		},
+		{
+			name: "without digest use relative when global end precedes start",
+			full: "前。甲始中。",
+			raw:  `{"start":"始","end":"。","startindex":0,"endindex":0}`,
+			want: "始中。", mode: "occurrence-relative",
+		},
+		{
+			name: "single emoji selection",
+			full: "甲😀乙",
+			raw:  `{"start":"😀","end":"😀","startindex":0,"endindex":0,"quotemd5":"` + md5Hex("😀") + `"}`,
+			want: "😀", mode: "occurrence-global",
+		},
+		{
+			name: "overlapping markers without digest follow global candidate",
+			full: "甲乙丙",
+			raw:  `{"start":"甲乙","end":"甲","startindex":0,"endindex":0}`,
+			want: "甲", mode: "occurrence-global",
+		},
+		{name: "nil metadata", full: "甲乙", raw: `null`},
+		{name: "empty source", raw: `{"start":"甲","end":"乙","startindex":0,"endindex":0}`},
+		{name: "missing start", full: "甲乙", raw: `{"end":"乙","startindex":0,"endindex":0}`},
+		{name: "missing end", full: "甲乙", raw: `{"start":"甲","startindex":0,"endindex":0}`},
+		{name: "missing start occurrence", full: "甲乙", raw: `{"start":"甲","end":"乙","endindex":0}`},
+		{name: "missing end occurrence", full: "甲乙", raw: `{"start":"甲","end":"乙","startindex":0}`},
+		{name: "null occurrence", full: "甲乙", raw: `{"start":"甲","end":"乙","startindex":null,"endindex":0}`},
+		{name: "negative start", full: "甲乙", raw: `{"start":"甲","end":"乙","startindex":-1,"endindex":0}`},
+		{name: "negative end", full: "甲乙", raw: `{"start":"甲","end":"乙","startindex":0,"endindex":-1}`},
+		{name: "start not found", full: "甲乙", raw: `{"start":"丙","end":"乙","startindex":0,"endindex":0}`},
+		{name: "occurrence out of range", full: "甲乙", raw: `{"start":"甲","end":"乙","startindex":0,"endindex":999}`},
+		{name: "digest mismatch", full: "甲乙", raw: `{"start":"甲","end":"乙","startindex":0,"endindex":0,"quotemd5":"00000000000000000000000000000000"}`},
 	}
 	for _, c := range cases {
-		got, unit, ok := slicePartialQuote(full, &c.p)
-		if !ok || got != sel || unit != c.wantUnit {
-			t.Fatalf("%s: got %q unit=%s ok=%v", c.name, got, unit, ok)
-		}
-	}
-	for name, p := range map[string]partialQuote{
-		"digest mismatch":   {StartIndex: runeStart, EndIndex: runeEnd, MD5: md5Hex("别的")},
-		"out of range":      {StartIndex: 5, EndIndex: 999, MD5: md5Hex(sel)},
-		"reversed":          {StartIndex: 9, EndIndex: 3},
-		"no digest no ends": {StartIndex: runeStart, EndIndex: runeEnd},
-	} {
-		if _, _, ok := slicePartialQuote(full, &p); ok {
-			t.Fatalf("%s must not match", name)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			var p *partialQuote
+			if err := json.Unmarshal([]byte(c.raw), &p); err != nil {
+				t.Fatal(err)
+			}
+			got, mode, ok := slicePartialQuote(c.full, p)
+			if ok != (c.want != "") || got != c.want || mode != c.mode {
+				t.Fatalf("got %q mode=%s ok=%v; want %q mode=%s", got, mode, ok, c.want, c.mode)
+			}
+		})
 	}
 }
 
@@ -186,9 +230,8 @@ func TestQuotedOwnMessageIsResolvedForAgent(t *testing.T) {
 
 	full := "我今天要测试不分文字引用功能。我今天要测试"
 	sel := "不分文字引用功能。"
-	start := len([]rune("我今天要测试"))
-	partial := fmt.Sprintf(`{"message_item":{"msg_id":"7523403615187383560"},"partial_text":{"start":"不","end":"。","startindex":%d,"endindex":%d,"quotemd5":"%s"}}`,
-		start, start+len([]rune(sel)), md5Hex(sel))
+	partial := fmt.Sprintf(`{"message_item":{"msg_id":"7523403615187383560"},"partial_text":{"start":"不","end":"。","startindex":0,"endindex":0,"quotemd5":"%s"}}`,
+		md5Hex(sel))
 	badPartial := `{"message_item":{"msg_id":"7523403615187383560"},"partial_text":{"start":"x","end":"y","startindex":1,"endindex":3,"quotemd5":"00000000000000000000000000000000"}}`
 
 	// HandleMessage persists the inbound text synchronously, so the quotes below can resolve it.

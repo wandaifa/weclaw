@@ -2,7 +2,7 @@
 
 ## 当前阶段
 
-本地定制微信桥接运行中；2026-10-07 新增 owner Codex 模型管理，配套后台在相邻 wx-clawbot 项目，完整功能历史见其 ROADMAP.md。版本 1.3.5，运行产物 bin/weclaw，默认 Agent 已切为 codex，Claude CLI 会话支持带策略指纹校验的跨重启持久化，18011 状态页与 18022 三主题后台已同步重构上线。
+本地定制微信桥接运行中；2026-10-07 新增 owner Codex 模型管理，配套后台在相邻 wx-clawbot 项目，完整功能历史见其 ROADMAP.md。版本 1.3.5，运行产物 bin/weclaw，默认 Agent 已切为 codex，Claude CLI 会话支持带策略指纹校验的跨重启持久化，18011 状态页与 18022 三主题后台已同步重构上线。整条引用用户消息已真机通过，用户消息的部分引用出现次数解析修复已部署，并于 2026-11-19 00:46 owner 微信真机验收通过。1.2.2 取证显示电脑版 4.2.0 固定样本未下发选区，手机端对相同 Bot 消息的短句于 2026-11-20 22:32 真机还原通过；旧手机长文案 MD5 未匹配仍待定位。
 
 ## 已完成
 
@@ -15,6 +15,14 @@
 - Claude CLI 会话跨重启持久化（1.2.5）。`CLIAgent` 通过可配置的 `SessionsPath`（启动入口传入 `~/.weclaw/sessions.json`）原子落盘会话映射，附带权限/人设策略指纹（策略变动自动丢弃旧会话不破隔离），并在 `--resume` 命中失效会话时自动清理并新开会话重试；本机运行配置默认 Agent 已切换为 `codex`。
 
 - 微信 Markdown 报价表、粗斜体、标题和图片展示（1.2.4）。普通 Agent 与终端回复保留表格原有行序，单元格内的转义竖线换为全角，子标题自动编号且保留作者已有编号。正文保留网络图片链接，普通 Agent 回复另发图片。Mac 微信实收「试香纸｜单张」「50」「0.20」三列，嵌套样例无残留星号。
+
+- 手机端引用 Bot 回复中的固定短句真机通过（运行版本 1.2.2）：2026-11-20 22:32:19 下发 partial_text，startindex=0/endindex=1，quotemd5 与预设短句 UTF-8 MD5 一致；22:32:20 日志 resolved=true/source=sent/partial=occurrence-global，22:32:28 bot 准确复述指定句子并发送成功。仅覆盖本次短句，不代表旧长文案问题已解决。
+
+- Bot 回复引用原始字段结构取证（weclaw 1.2.2）：2026-11-19 01:15:44「整条测试」与 01:16:01「片段测试」引用同一条 Bot 回复；解码前 envelope_shape 完全相同，message_shape 仅附言长度不同，完整层级及数组未发现 partial_text 或其他明确选区字段。两次均 source=sent、partial=none。以上仅为电脑端样本；随后 01:25 手机端已下发 partial_text，完整还原进展见进行中。
+
+- 1.2.1 用户消息部分引用修复及 owner 真机验收通过：按官方标记出现次数定位、global/relative 结束计数与 MD5 校验还原片段，失败回退整条。2026-11-19 00:46:00 日志 `resolved=true source=inbound partial=occurrence-global`，00:46:03 回复发送成功，实际回复与唯一 MD5 匹配片段一致；全量 Go、定向 race、20 个解析场景及历史样本回放通过。
+
+- 引用用户自己的整条消息已于 2026-11-19 owner 微信真机验收：source=inbound、partial=none，随后 agent 正常回复。
 
 - 首条入站消息延后欢迎已部署 1.0.2，2026-10-10 owner-only 真实发送验收通过，完成状态阻止重复发送。
 
@@ -29,6 +37,7 @@
 
 - 1.3.5 已部署，待 owner 在手机微信确认前 20 秒的输入停顿和生图提醒。
 
+- Bot 回复手机端旧长片段 MD5 不匹配（待定位）：2026-11-19 01:23:09 整条测试无 partial_text，01:25:20 片段测试下发 start/end/startindex/endindex/quotemd5，引用同一条 Bot 消息；协议字段已能区分。现有解析 01:25:21 为 source=sent、partial=unmatched，回退整条；保存原文及单换行/无换行/CRLF 版本的任意连续片段均未命中下发 MD5，具体原文或校验差异待确认，尚不能验收成功。
 
 ## 待办
 
@@ -53,6 +62,8 @@
 
 - 2026-12-05：本机 WeClaw 启动服务接入 Shadowrocket 的 127.0.0.1:7890 代理。重新加载后核实桥接和 Codex 子进程均取得三个代理变量。目标 Bot 于 23:44:00 收到微信消息，23:44:04 微信接口接受回包，23:44:19 同步游标更新，18011 健康检查返回 HTTP 200。
 
+- 2026-12-05：本机 main 快进至 1.2.5（f838080）。合并路线图两边的记录，升级前后 5 个未提交 Go 文件的 SHA-256 均一致。全量 Go 测试与 agent、cmd、config、ilink、messaging 五个包的竞态测试通过。经 `make deploy` 后，独立确认 CLI 版本 1.2.5，launchd 桥接进程运行，18011 健康检查及 18022 管理页面均返回 HTTP 200。Claude 会话跨重启已通过自动化测试，微信实聊待验收。
+
 - 2026-12-03：1.2.6 同步重构 18011 状态页为精密工业暗调；`go test ./api -count=1` 通过，`make deploy` 部署后 `weclaw --version` = 1.2.6、bridge running（PID 8835），18011 `/health` 与 `/` 及 18022 后台 `/`、`/assets/styles.css`、`/assets/app.js` 均返回 HTTP 200，Chrome 实机截屏验收通过。
 
 - 2026-12-03：1.2.5 完成 Claude CLI 会话跨重启持久化（5 项单元测试覆盖跨重启恢复、ResetSession 清理、人设/权限变更丢弃旧会话、失效 session 自动重试、多 agent 共存与损坏文件保护），`go test -race ./agent/... ./cmd/... ./config/...` 全通过。本机 `~/.weclaw/config.json` 的 `default_agent` 已改为 `codex`；补建 `/opt/homebrew/bin/weclaw` 软链接后 `make deploy` 一次通过，独立复验 `weclaw --version` 为 `1.2.5`，bridge 运行（PID 37983），日志确认 `default: codex`（codex app-server PID 42902 就绪）且 18011 监听正常。本次未主动发送微信测试消息，真实微信 `/claude` 重启续聊效果留待实际使用验收。
@@ -60,6 +71,24 @@
 - 2026-11-25 22:48，项目发送函数向原 owner 测试会话发送「微信排版复测」及一张图片。Mac 微信显示「1. 商品检查」「2. 报价明细」，英文 Italic 加粗倾斜、无星号。表格最后一行三列完整，图片链接下方显示独立 GitHub 标志缩略图。定向测试覆盖默认 Agent 和终端两条发送路径，全量 Go 测试及排版定向 race 均通过。经 `make deploy` 补拉，独立复验版本 1.2.4、bridge 运行、18011 健康检查与 18022 页面正常。本次收件端验收为 Mac 微信。
 
 - 2026-11-21：1.2.3 表格换行修正。截图对应原始回复（terminal）表头与分隔行原本连续，旧格式化器及实际发送链路均复现行间插空行；修正后 7 个排版场景、发送集成测试、messaging 包、`go test ./... -count=1` 与 Markdown／终端发送定向 race 均通过。`make deploy` 按预期补拉后成功，独立复验 CLI 1.2.3、bridge running/PID11119，18011 /health 与 18022 页面均 HTTP 200。未主动发送微信；微信实际显示待 owner 验收。
+
+- 2026-11-20 22:32 手机固定短句验收：与电脑版使用同一服务端 Bot 消息，手机明确下发 partial_text；MD5=d7e64c00dfa7fa88f6b3d7c00902741c 与预设短句一致，source=sent/partial=occurrence-global，实际回复准确复述选区。确认手机端 Bot 片段解析并非普遍失败；旧长文案的未匹配原因仍待确认。本次仅补验收文档，无代码或版本变更。
+
+- 2026-11-20 22:21—22:22：电脑版微信 4.2.0/build270390 对同一固定 67 字 Bot 文案做整条及两次片段引用，完整 raw 结构均无 partial_text，均 source=sent/partial=none，片段测试回复仍看到完整三段。不能归因为未升级；下一步手机对同一固定短句对照，当前无代码或版本变更。
+
+- 2026-11-20：确认本机微信 4.2.0/build270390；owner 新入站刷新上下文后，本机 API 固定短文案发送 HTTP200，sent_chunks 独立确认唯一服务端消息记录，待新版电脑版整条／片段引用对照。运行代码及版本不变。
+
+- 2026-11-19 后续排查：对照官方 2.4.10 定位、UTF-8 MD5 与发送缓存路径未见实现差异；用户提供文案 203 字与发送缓存对应 204 字仅差一个 LF，两者 MD5 均未命中，发送前 Markdown 子串也无命中。待确认所贴内容是否完整选区；原始首尾标记值未留存，暂不修改算法或放宽校验。
+
+- 2026-11-19 01:23—01:25 手机端对照：整条引用无 partial_text，片段引用明确包含该字段；同一 Bot 消息被引用。ref-probe 为 startindex=2、endindex=1，quotemd5 已记录；quote 为 resolved=true、source=sent、partial=unmatched，未正确还原片段。只读检查 2416 字原文及三种换行归一化版本的全部连续子串，MD5 均无命中，未据此猜测根因。本轮仅更新调研记录，无运行代码或版本变更。
+
+- 2026-11-19 01:15—01:16 原始结构真机对照：只读日志与数据库核对两条附言、相同被引用消息 ID、两条 raw probe 完整结构及 source=sent/partial=none。独立递归比对 envelope 差异为空，message_shape 唯一差异为 text_item.text 长度 5/4；未发现标准选区字段。原始字符串/数值仅类型长度，未保存未脱敏原始响应，结论限于已识别字段与本次样本。未改代码或版本，探针保持启用。
+
+- 2026-11-19：1.2.2 owner 原始引用字段探针。HTTP 集成测试先在旧实现失败，改后验证未知字段与后续数组元素不丢失、混合批次不记录非 owner 消息、正文/令牌及嵌套字符串数值脱敏、正常响应解析不变；6 类作用域检查、`go test ./... -count=1`、`go test -race ./ilink -count=1` 与独立复核通过。make deploy 后独立确认版本 1.2.2、bridge 运行，18011 /health 与 18022 页面 HTTP 200。未主动发微信，尚待 Bot 回复整条／片段引用采样；本轮不改引用解析算法。
+
+- 2026-11-19 00:46 真机验收：owner 部分引用已下发 partial_text；解析日志 `resolved=true source=inbound partial=occurrence-global`，00:46:02 agent 成功返回，00:46:03 微信回复发送成功。只读数据库逐条核对，被引用原文中唯一匹配 quotemd5 的片段与 bot 实际回复一致。部分引用从待验收移至已完成；本次仅更新验收文档，不改代码或版本。
+
+- 2026-11-19：1.2.1 部分引用修复，20 个解析场景与引用集成测试、`go test ./... -count=1`、引用定向 race 全过；两条历史真实样本 overlay 回放还原 39 字与 6 字片段，均 occurrence-global。make deploy 后独立确认 1.2.1、bridge 运行及本机 API HTTP 200。未主动发微信，部分引用待 owner 真机验收；当前全量测试通过，旧快照测试已不构成阻塞。
 
 - 2026-10-21 提交前：仅包含延后欢迎相关改动的暂存区快照 go test ./... 全包通过，后台 Python 27 项通过；owner 真实发送沿用 2026-10-10 已通过的验收，本次没有发送微信消息。原有无关改动保留。
 

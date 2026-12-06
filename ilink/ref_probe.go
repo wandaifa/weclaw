@@ -7,6 +7,8 @@ import (
 	"log"
 	"sort"
 	"strings"
+
+	"github.com/fastclaw-ai/weclaw/config"
 )
 
 // refProbeValueKeys are ID, enum and timestamp fields whose values are logged so
@@ -77,4 +79,79 @@ func shapeOf(key string, v any) string {
 	default:
 		return "unknown"
 	}
+}
+
+// logRawQuoteProbe inspects getupdates before typed decoding can discard new
+// fields. Only owner quotes are logged; other users in the batch are excluded.
+func logRawQuoteProbe(botID string, body []byte) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return
+	}
+	var messages []json.RawMessage
+	if err := json.Unmarshal(envelope["msgs"], &messages); err != nil {
+		return
+	}
+	var envelopeShape string
+	for _, raw := range messages {
+		var header struct {
+			FromUserID string    `json:"from_user_id"`
+			MessageID  MessageID `json:"message_id"`
+			ItemList   []struct {
+				RefMsg json.RawMessage `json:"ref_msg"`
+			} `json:"item_list"`
+		}
+		if err := json.Unmarshal(raw, &header); err != nil || !config.IsOwner(header.FromUserID) {
+			continue
+		}
+		quoted := false
+		for _, item := range header.ItemList {
+			if len(item.RefMsg) > 0 && !bytes.Equal(bytes.TrimSpace(item.RefMsg), []byte("null")) {
+				quoted = true
+				break
+			}
+		}
+		if !quoted {
+			continue
+		}
+		if envelopeShape == "" {
+			delete(envelope, "msgs")
+			envelopeJSON, _ := json.Marshal(envelope)
+			envelopeShape = describeRawQuoteShape(envelopeJSON)
+		}
+		log.Printf("[raw-quote-probe] bot=%s message_id=%d envelope_shape=%s message_shape=%s",
+			botID, header.MessageID, envelopeShape, describeRawQuoteShape(raw))
+	}
+}
+
+// describeRawQuoteShape retains every field and array element, including fields
+// unknown to our structs. All strings and numbers are reduced to type/length;
+// even familiar key names cannot expose text, tokens or nested credentials.
+func describeRawQuoteShape(raw []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return fmt.Sprintf("invalid(len=%d)", len(raw))
+	}
+	data, _ := json.Marshal(redactRawQuoteValue(value))
+	return string(data)
+}
+
+func redactRawQuoteValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, item := range v {
+			v[key] = redactRawQuoteValue(item)
+		}
+	case []any:
+		for i, item := range v {
+			v[i] = redactRawQuoteValue(item)
+		}
+	case string:
+		return fmt.Sprintf("str(len=%d)", len([]rune(v)))
+	case json.Number:
+		return fmt.Sprintf("num(len=%d)", len(v.String()))
+	}
+	return value
 }
