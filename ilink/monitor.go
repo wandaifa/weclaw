@@ -2,7 +2,6 @@ package ilink
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -26,12 +25,11 @@ type MessageHandler func(ctx context.Context, client *Client, msg WeixinMessage)
 
 // Monitor manages the long-poll loop for receiving messages.
 type Monitor struct {
-	client        *Client
-	handler       MessageHandler
-	getUpdatesBuf string
-	bufPath       string
-	failures      int
-	lastActivity  time.Time
+	client       *Client
+	handler      MessageHandler
+	journal      *InboundJournal
+	failures     int
+	lastActivity time.Time
 }
 
 // NewMonitor creates a new long-poll monitor.
@@ -42,15 +40,23 @@ func NewMonitor(client *Client, handler MessageHandler) (*Monitor, error) {
 	}
 	accountID := NormalizeAccountID(client.BotID())
 	bufPath := filepath.Join(home, ".weclaw", "accounts", accountID+".sync.json")
+	return newMonitorAt(client, handler, bufPath)
+}
 
-	m := &Monitor{
+func newMonitorAt(client *Client, handler MessageHandler, bufPath string) (*Monitor, error) {
+	journal, err := NewInboundJournal(bufPath)
+	if err != nil {
+		return nil, err
+	}
+	if cursor := journal.Cursor(); cursor != "" {
+		log.Printf("[monitor] loaded sync buf from %s", bufPath)
+	}
+	return &Monitor{
 		client:       client,
 		handler:      handler,
-		bufPath:      bufPath,
+		journal:      journal,
 		lastActivity: time.Now(),
-	}
-	m.loadBuf()
-	return m, nil
+	}, nil
 }
 
 // Run starts the long-poll loop. It blocks until ctx is cancelled.
@@ -58,6 +64,31 @@ func NewMonitor(client *Client, handler MessageHandler) (*Monitor, error) {
 func (m *Monitor) Run(ctx context.Context) error {
 	botID := m.client.BotID()
 	log.Printf("[monitor] bot=%s starting long-poll loop", botID)
+
+	if err := m.client.NotifyStart(ctx); err != nil {
+		log.Printf("[monitor] bot=%s notifystart failed: %v", botID, err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := m.client.NotifyStop(stopCtx); err != nil {
+			log.Printf("[monitor] bot=%s notifystop failed: %v", botID, err)
+		}
+	}()
+
+	if n := m.journal.InterruptedCount(); n > 0 {
+		log.Printf("[monitor] bot=%s WARNING: %d interrupted inbound message(s) retained without automatic replay", botID, n)
+	}
+	for _, pending := range m.journal.Pending() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		msgCtx := WithMessageLease(ctx, pending.Lease)
+		logRefMsgProbe(botID, pending.Message)
+		m.handler(msgCtx, m.client, pending.Message)
+	}
+
+	nextPollTimeout := longPollTimeout
 
 	for {
 		select {
@@ -67,7 +98,7 @@ func (m *Monitor) Run(ctx context.Context) error {
 		default:
 		}
 
-		resp, err := m.client.GetUpdates(ctx, m.getUpdatesBuf)
+		resp, err := m.client.GetUpdatesWithTimeout(ctx, m.journal.Cursor(), nextPollTimeout)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -91,12 +122,18 @@ func (m *Monitor) Run(ctx context.Context) error {
 		m.failures = 0
 		m.lastActivity = time.Now()
 
-		// Session expired — reset a stale sync buf once, then stop this account.
-		if resp.ErrCode == errCodeSessionExpired {
-			if m.getUpdatesBuf != "" {
+		if resp.LongPollingTimeoutMs > 0 {
+			nextPollTimeout = time.Duration(resp.LongPollingTimeoutMs) * time.Millisecond
+		}
+
+		// Session expired / stale token — reset a stale sync buf once, then stop this account.
+		if resp.ErrCode == errCodeSessionExpired || resp.Ret == errCodeSessionExpired {
+			if m.journal.Cursor() != "" {
 				log.Printf("[monitor] bot=%s session expired, resetting sync buf", botID)
-				m.getUpdatesBuf = ""
-				m.saveBuf()
+				if err := m.journal.ResetCursor(); err != nil {
+					log.Printf("[monitor] bot=%s failed to reset sync buf: %v", botID, err)
+					return err
+				}
 				continue
 			}
 			// Sync buf already empty and the server still returns session expired:
@@ -106,21 +143,39 @@ func (m *Monitor) Run(ctx context.Context) error {
 		}
 
 		// Other server errors
-		if resp.Ret != 0 && resp.ErrCode != 0 {
-			log.Printf("[monitor] bot=%s server error: ret=%d errcode=%d errmsg=%s", botID, resp.Ret, resp.ErrCode, resp.ErrMsg)
+		if resp.Ret != 0 || resp.ErrCode != 0 {
+			m.failures++
+			backoff := m.calcBackoff()
+			log.Printf("[monitor] bot=%s server error (backoff=%s): ret=%d errcode=%d errmsg=%s",
+				botID, backoff, resp.Ret, resp.ErrCode, resp.ErrMsg)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			continue
 		}
 
-		// Update buf for next poll
-		if resp.GetUpdatesBuf != "" {
-			m.getUpdatesBuf = resp.GetUpdatesBuf
-			m.saveBuf()
+		// Persist cursor and inbound messages atomically before dispatching.
+		var leases []*MessageLease
+		if resp.GetUpdatesBuf != "" || len(resp.Msgs) > 0 {
+			var recordErr error
+			leases, recordErr = m.journal.RecordBatch(resp.GetUpdatesBuf, resp.Msgs)
+			if recordErr != nil {
+				log.Printf("[monitor] bot=%s failed to persist inbound batch, stopping monitor to prevent message loss: %v", botID, recordErr)
+				return recordErr
+			}
 		}
 
-		// Process messages concurrently — don't block the poll loop
-		for _, msg := range resp.Msgs {
+		// Dispatch messages synchronously in FIFO order; Handler enqueues onto per-chat queues without blocking.
+		for i, msg := range resp.Msgs {
+			var lease *MessageLease
+			if i < len(leases) {
+				lease = leases[i]
+			}
+			msgCtx := WithMessageLease(ctx, lease)
 			logRefMsgProbe(botID, msg)
-			go m.handler(ctx, m.client, msg)
+			m.handler(msgCtx, m.client, msg)
 		}
 	}
 }
@@ -135,34 +190,6 @@ func (m *Monitor) calcBackoff() time.Duration {
 		}
 	}
 	return d
-}
-
-type syncData struct {
-	GetUpdatesBuf string `json:"get_updates_buf"`
-}
-
-func (m *Monitor) loadBuf() {
-	data, err := os.ReadFile(m.bufPath)
-	if err != nil {
-		return
-	}
-	var s syncData
-	if json.Unmarshal(data, &s) == nil && s.GetUpdatesBuf != "" {
-		m.getUpdatesBuf = s.GetUpdatesBuf
-		log.Printf("[monitor] loaded sync buf from %s", m.bufPath)
-	}
-}
-
-func (m *Monitor) saveBuf() {
-	dir := filepath.Dir(m.bufPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		log.Printf("[monitor] failed to create buf dir: %v", err)
-		return
-	}
-	data, _ := json.Marshal(syncData{GetUpdatesBuf: m.getUpdatesBuf})
-	if err := os.WriteFile(m.bufPath, data, 0o600); err != nil {
-		log.Printf("[monitor] failed to save buf: %v", err)
-	}
 }
 
 // FormatMessageSummary returns a short description of a message for logging.
