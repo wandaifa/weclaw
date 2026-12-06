@@ -1719,3 +1719,249 @@ func TestHandleMessageStartsTypingWhileOrdinaryTextAwaitsMerge(t *testing.T) {
 		t.Fatalf("model received %q, want one merged message", replies)
 	}
 }
+
+type multiImageRecordingAgent struct {
+	policyRecordingAgent
+	multiCalls []multiImageCall
+}
+
+type multiImageCall struct {
+	conversationID string
+	message        string
+	images         [][]byte
+}
+
+func (a *multiImageRecordingAgent) ChatWithImages(_ context.Context, conversationID string, message string, images []*agent.ImageInput) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	copied := make([][]byte, 0, len(images))
+	for _, img := range images {
+		copied = append(copied, append([]byte(nil), img.Data...))
+	}
+	a.multiCalls = append(a.multiCalls, multiImageCall{
+		conversationID: conversationID,
+		message:        message,
+		images:         copied,
+	})
+	a.calls = append(a.calls, fmt.Sprintf("images:%d:%s:%s", len(images), conversationID, message))
+	return "ok", nil
+}
+
+func (a *multiImageRecordingAgent) multiCallsSnapshot() []multiImageCall {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]multiImageCall(nil), a.multiCalls...)
+}
+
+func TestHandleMessageMergesMultipleImagesAndTrailingTextIntoChatWithImages(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/1.png":
+			w.Write([]byte{0x89, 0x50, 0x4E, 0x47, 1})
+		case "/2.png":
+			w.Write([]byte{0x89, 0x50, 0x4E, 0x47, 2})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer imgSrv.Close()
+
+	srv, _ := newFakeIlinkServer(t)
+	defer srv.Close()
+
+	h := newTestHandler()
+	model := &multiImageRecordingAgent{}
+	h.SetDefaultAgent("codex", model)
+	if err := h.SetMergeSettings(MergeSettings{IdleDelay: time.Second, MaxWait: 2 * time.Second, MaxMessages: 3, MaxChars: 4000}); err != nil {
+		t.Fatal(err)
+	}
+
+	client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot1@im.bot", BaseURL: srv.URL})
+	owner := config.OwnerUserIDs()[0]
+
+	img1 := ilink.WeixinMessage{
+		MessageID:    1001,
+		FromUserID:   owner,
+		MessageType:  ilink.MessageTypeUser,
+		MessageState: ilink.MessageStateFinish,
+		ContextToken: "c1",
+		ItemList:     []ilink.MessageItem{{Type: ilink.ItemTypeImage, ImageItem: &ilink.ImageItem{URL: imgSrv.URL + "/1.png"}}},
+	}
+	img2 := ilink.WeixinMessage{
+		MessageID:    1002,
+		FromUserID:   owner,
+		MessageType:  ilink.MessageTypeUser,
+		MessageState: ilink.MessageStateFinish,
+		ContextToken: "c2",
+		ItemList:     []ilink.MessageItem{{Type: ilink.ItemTypeImage, ImageItem: &ilink.ImageItem{URL: imgSrv.URL + "/2.png"}}},
+	}
+	txt := ilink.WeixinMessage{
+		MessageID:    1003,
+		FromUserID:   owner,
+		MessageType:  ilink.MessageTypeUser,
+		MessageState: ilink.MessageStateFinish,
+		ContextToken: "c3",
+		ItemList:     []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: "逐项核对"}}},
+	}
+
+	h.HandleMessage(context.Background(), client, img1)
+	h.HandleMessage(context.Background(), client, img2)
+	h.HandleMessage(context.Background(), client, txt)
+	h.waitForIdle()
+
+	calls := model.multiCallsSnapshot()
+	if len(calls) != 1 {
+		t.Fatalf("ChatWithImages calls = %d, want 1", len(calls))
+	}
+	if calls[0].message != "逐项核对" || len(calls[0].images) != 2 {
+		t.Fatalf("call = %+v", calls[0])
+	}
+	if calls[0].images[0][4] != 1 || calls[0].images[1][4] != 2 {
+		t.Fatalf("image order mismatch: %v", calls[0].images)
+	}
+}
+
+func TestHandleImagesMessageIsolatesPartialDownloadFailure(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fail.png" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Write([]byte{0x89, 0x50, 0x4E, 0x47, 9})
+	}))
+	defer imgSrv.Close()
+
+	srv, _ := newFakeIlinkServer(t)
+	defer srv.Close()
+
+	h := newTestHandler()
+	model := &multiImageRecordingAgent{}
+	h.SetDefaultAgent("codex", model)
+
+	client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot1@im.bot", BaseURL: srv.URL})
+	owner := config.OwnerUserIDs()[0]
+	msg := ilink.WeixinMessage{
+		MessageID:    2001,
+		FromUserID:   owner,
+		MessageType:  ilink.MessageTypeUser,
+		MessageState: ilink.MessageStateFinish,
+		ContextToken: "ctx",
+	}
+
+	_, handled := h.handleImagesMessage(context.Background(), client, msg, []*ilink.ImageItem{
+		{URL: imgSrv.URL + "/fail.png"},
+		{URL: imgSrv.URL + "/ok.png"},
+	}, "只看第二张", nil)
+	if !handled {
+		t.Fatal("expected partial image batch to still handle remaining image")
+	}
+	calls := model.callsSnapshot()
+	if len(calls) != 1 || !strings.Contains(calls[0], "只看第二张") || !strings.Contains(calls[0], "1 张图片下载失败") {
+		t.Fatalf("calls = %v", calls)
+	}
+}
+
+func TestHandleImagesMessageNonOwnerMultiImageEnforcesIsolation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	if err := persona.Save(dir, persona.DefaultName, "脱敏人格文本"); err != nil {
+		t.Fatalf("persona.Save: %v", err)
+	}
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte{0x89, 0x50, 0x4E, 0x47, 1, 2, 3})
+	}))
+	defer imgSrv.Close()
+
+	srv, _ := newFakeIlinkServer(t)
+	defer srv.Close()
+
+	h := NewHandler(nil, nil)
+	h.SetPersonaDir(dir)
+	model := &multiImageRecordingAgent{}
+	h.SetDefaultAgent("codex-shared", model)
+
+	client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot1@im.bot", BaseURL: srv.URL})
+	nonOwner := "non-owner-multi@im.wechat"
+	msg := newTestMessage(nonOwner, "", 1)
+
+	h.handleImagesMessage(context.Background(), client, msg, []*ilink.ImageItem{
+		{URL: imgSrv.URL + "/a.png"},
+		{URL: imgSrv.URL + "/b.png"},
+	}, "帮我看图", nil)
+
+	override, ok := model.personaOverrideFor(nonOwner)
+	if !ok || override.SystemPrompt != "脱敏人格文本" || override.FullToolAccess {
+		t.Fatalf("unexpected non-owner override: ok=%v override=%+v", ok, override)
+	}
+	if calls := model.multiCallsSnapshot(); len(calls) != 1 || len(calls[0].images) != 2 {
+		t.Fatalf("expected ChatWithImages call with 2 images, got %+v", calls)
+	}
+}
+
+func TestProcessQueuedMessageJournalLeaseTransitions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	srv, _ := newFakeIlinkServer(t)
+	defer srv.Close()
+	client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot1@im.bot", BaseURL: srv.URL})
+	owner := config.OwnerUserIDs()[0]
+
+	t.Run("finished removes entry from journal", func(t *testing.T) {
+		syncPath := filepath.Join(t.TempDir(), "sync.json")
+		j, err := ilink.NewInboundJournal(syncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := newTestMessage(owner, "/info", 77)
+		leases, err := j.RecordBatch("c1", []ilink.WeixinMessage{msg})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		h := newTestHandler()
+		h.HandleMessage(ilink.WithMessageLease(context.Background(), leases[0]), client, msg)
+		h.waitForIdle()
+
+		reopened, err := ilink.NewInboundJournal(syncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(reopened.Pending()) != 0 || reopened.InterruptedCount() != 0 {
+			t.Fatalf("expected clean journal after completion, got pending=%d interrupted=%d", len(reopened.Pending()), reopened.InterruptedCount())
+		}
+	})
+
+	t.Run("canceled during merge window remains pending for restart", func(t *testing.T) {
+		syncPath := filepath.Join(t.TempDir(), "sync.json")
+		j, err := ilink.NewInboundJournal(syncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := newTestMessage(owner, "等一下再发", 88)
+		leases, err := j.RecordBatch("c1", []ilink.WeixinMessage{msg})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		h := newTestHandler()
+		h.SetDefaultAgent("codex", &recordingAgent{})
+		if err := h.SetMergeSettings(MergeSettings{IdleDelay: 3 * time.Second, MaxWait: 5 * time.Second, MaxMessages: 5, MaxChars: 1000}); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(ilink.WithMessageLease(context.Background(), leases[0]))
+		h.HandleMessage(ctx, client, msg)
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+		h.WaitForDrain(2 * time.Second)
+
+		reopened, err := ilink.NewInboundJournal(syncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pending := reopened.Pending(); len(pending) != 1 || pending[0].Message.MessageID != 88 {
+			t.Fatalf("expected pending message 88 after pre-exec cancel, got %+v", pending)
+		}
+	})
+}

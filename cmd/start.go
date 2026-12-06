@@ -659,6 +659,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 	}()
 
 	accountManager.Wait()
+	handler.WaitForDrain(5 * time.Second)
 	log.Println("All monitors stopped")
 	return nil
 }

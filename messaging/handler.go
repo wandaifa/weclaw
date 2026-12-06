@@ -180,12 +180,14 @@ type chatQueue struct {
 }
 
 type chatJob struct {
-	ctx       context.Context
-	client    *ilink.Client
-	msg       ilink.WeixinMessage
-	text      string
-	mergeable bool
-	run       func()
+	ctx        context.Context
+	client     *ilink.Client
+	msg        ilink.WeixinMessage
+	text       string
+	mergeable  bool
+	sourceMsgs []ilink.WeixinMessage
+	leases     []*ilink.MessageLease
+	run        func()
 }
 
 // NewHandler creates a new message handler.
@@ -800,11 +802,15 @@ func (h *Handler) parseCommand(text string) ([]string, string) {
 
 // HandleMessage queues a message so one Bot/user conversation is processed in order.
 func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage) {
+	lease := ilink.LeaseFromContext(ctx)
+
 	// Only process user messages that are finished
 	if msg.MessageType != ilink.MessageTypeUser {
+		lease.MarkFinished()
 		return
 	}
 	if msg.MessageState != ilink.MessageStateFinish {
+		lease.MarkFinished()
 		return
 	}
 
@@ -812,6 +818,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	// (voice messages may trigger multiple finish-state updates)
 	if msg.MessageID != 0 {
 		if _, loaded := h.seenMsgs.LoadOrStore(msg.MessageID, time.Now()); loaded {
+			lease.MarkFinished()
 			return
 		}
 		// Clean up old entries periodically (fire-and-forget)
@@ -832,12 +839,37 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		log.Printf("[handler] bot=%s received from %s: %q", botID, msg.FromUserID, truncate(text, 80))
 		persistInboundText(botID, msg, text)
 	}
+
+	var leases []*ilink.MessageLease
+	if lease != nil {
+		leases = []*ilink.MessageLease{lease}
+	}
+	hasImage := extractImage(msg) != nil
+	noQuoteNoTerminal := extractQuoteRef(msg) == nil && !h.isTerminalPassthroughNoMerge(botID, msg.FromUserID)
+	mergeableText := directText && h.isMergeableText(text) && !isContinuationAcknowledgement(text) && noQuoteNoTerminal
+	mergeableImage := text == "" && hasImage && noQuoteNoTerminal
+
 	key := chatKey(client, msg.FromUserID)
-	queued, notifyOverload := h.enqueueChat(key, chatJob{ctx: ctx, client: client, msg: msg, text: text, mergeable: directText && h.isMergeableText(text) && !isContinuationAcknowledgement(text) && extractQuoteRef(msg) == nil && !h.isTerminalPassthroughNoMerge(botID, msg.FromUserID)})
-	if !queued && notifyOverload {
-		reply := "消息较多，我会按顺序处理；请稍后再发新的需求。"
-		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, NewClientID()); err != nil {
-			log.Printf("[handler] failed to send queue notice to %s: %v", msg.FromUserID, err)
+	queued, notifyOverload := h.enqueueChat(key, chatJob{
+		ctx:        ctx,
+		client:     client,
+		msg:        msg,
+		text:       text,
+		mergeable:  mergeableText || mergeableImage,
+		sourceMsgs: []ilink.WeixinMessage{msg},
+		leases:     leases,
+	})
+	if !queued {
+		lease.MarkFinished()
+		if notifyOverload {
+			reply := "消息较多，我会按顺序处理；请稍后再发新的需求。"
+			go func() {
+				noticeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+				if err := SendTextReply(noticeCtx, client, msg.FromUserID, reply, msg.ContextToken, NewClientID()); err != nil {
+					log.Printf("[handler] failed to send queue notice to %s: %v", msg.FromUserID, err)
+				}
+			}()
 		}
 	}
 }
@@ -895,6 +927,24 @@ func (h *Handler) waitForIdle() {
 	h.chatWG.Wait()
 }
 
+// WaitForDrain waits up to timeout for queued and active chat jobs to finish
+// updating their final journal state before shutdown exits.
+func (h *Handler) WaitForDrain(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		h.chatWG.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
 func (h *Handler) runChatQueue(queue *chatQueue) {
 	defer h.chatWG.Done()
 	for {
@@ -935,7 +985,23 @@ func (h *Handler) processQueuedMessage(queue *chatQueue, job chatJob) {
 		}
 		job = h.mergeQueuedText(queue, job)
 	}
-	h.handleMessage(job.ctx, job.client, job.msg)
+	if job.ctx != nil && job.ctx.Err() != nil {
+		// Shutdown canceled before execution started: keep leases pending in the journal.
+		return
+	}
+	for _, lease := range job.leases {
+		lease.MarkStarted()
+	}
+	h.handleMessageBatch(job.ctx, job.client, job.msg, job.sourceMsgs)
+	if job.ctx != nil && job.ctx.Err() != nil {
+		for _, lease := range job.leases {
+			lease.MarkInterrupted()
+		}
+		return
+	}
+	for _, lease := range job.leases {
+		lease.MarkFinished()
+	}
 }
 
 func (h *Handler) isMergeableText(text string) bool {
@@ -948,32 +1014,51 @@ func (h *Handler) isMergeableText(text string) bool {
 
 func (h *Handler) mergeQueuedText(queue *chatQueue, first chatJob) chatJob {
 	settings := h.MergeSettings()
-	texts := []string{first.text}
+	batch := []chatJob{first}
 	chars := len(first.text)
-	latest := first
 	idle := time.NewTimer(settings.IdleDelay)
 	deadline := time.NewTimer(settings.MaxWait)
 	defer idle.Stop()
 	defer deadline.Stop()
+
+	var ctxDone <-chan struct{}
+	if first.ctx != nil {
+		ctxDone = first.ctx.Done()
+	}
+
 	for {
 		select {
+		case <-ctxDone:
+			return mergedBatchJob(batch)
 		case <-queue.wake:
 			queue.mu.Lock()
 			merged := false
-			for len(queue.jobs) > 0 && len(texts) < settings.MaxMessages {
+			for len(queue.jobs) > 0 && len(batch) < settings.MaxMessages {
 				next := queue.jobs[0]
-				if !next.mergeable || chars+1+len(next.text) > settings.MaxChars {
+				if !next.mergeable {
+					break
+				}
+				nextLen := len(next.text)
+				if nextLen > 0 && chars > 0 && chars+1+nextLen > settings.MaxChars {
+					break
+				}
+				if nextLen > 0 && chars == 0 && nextLen > settings.MaxChars {
 					break
 				}
 				queue.jobs = queue.jobs[1:]
-				texts = append(texts, next.text)
-				chars += 1 + len(next.text)
-				latest = next
+				batch = append(batch, next)
+				if nextLen > 0 {
+					if chars > 0 {
+						chars += 1 + nextLen
+					} else {
+						chars = nextLen
+					}
+				}
 				merged = true
 			}
 			queue.mu.Unlock()
-			if len(texts) >= settings.MaxMessages || chars >= settings.MaxChars {
-				return mergedJob(first, latest, texts)
+			if len(batch) >= settings.MaxMessages || chars >= settings.MaxChars {
+				return mergedBatchJob(batch)
 			}
 			if merged {
 				if !idle.Stop() {
@@ -985,22 +1070,60 @@ func (h *Handler) mergeQueuedText(queue *chatQueue, first chatJob) chatJob {
 				idle.Reset(settings.IdleDelay)
 			}
 		case <-idle.C:
-			return mergedJob(first, latest, texts)
+			return mergedBatchJob(batch)
 		case <-deadline.C:
-			return mergedJob(first, latest, texts)
+			return mergedBatchJob(batch)
 		}
 	}
 }
 
-func mergedJob(first, latest chatJob, texts []string) chatJob {
-	if len(texts) == 1 {
-		return first
+func mergedBatchJob(batch []chatJob) chatJob {
+	if len(batch) == 1 {
+		return batch[0]
 	}
+	first := batch[0]
+	latest := batch[len(batch)-1]
+
+	var texts []string
+	var imageItems []ilink.MessageItem
+	var sourceMsgs []ilink.WeixinMessage
+	var leases []*ilink.MessageLease
+
+	for _, item := range batch {
+		leases = append(leases, item.leases...)
+		if item.text != "" {
+			texts = append(texts, item.text)
+		}
+		for _, img := range extractImages(item.msg) {
+			imageItems = append(imageItems, ilink.MessageItem{Type: ilink.ItemTypeImage, ImageItem: img})
+			sourceMsgs = append(sourceMsgs, item.msg)
+		}
+	}
+
 	merged := first
 	merged.msg.ContextToken = latest.msg.ContextToken
-	merged.msg.ItemList = []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: strings.Join(texts, "\n")}}}
-	merged.text = strings.Join(texts, "\n")
-	log.Printf("[handler] merged %d consecutive messages from %s", len(texts), first.msg.FromUserID)
+	merged.leases = leases
+	merged.sourceMsgs = sourceMsgs
+
+	if len(imageItems) == 0 {
+		combined := strings.Join(texts, "\n")
+		merged.msg.ItemList = []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: combined}}}
+		merged.text = combined
+		log.Printf("[handler] merged %d consecutive messages from %s", len(batch), first.msg.FromUserID)
+		return merged
+	}
+
+	items := make([]ilink.MessageItem, 0, len(imageItems)+1)
+	items = append(items, imageItems...)
+	if len(texts) > 0 {
+		combined := strings.Join(texts, "\n")
+		items = append(items, ilink.MessageItem{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: combined}})
+		merged.text = combined
+	} else {
+		merged.text = ""
+	}
+	merged.msg.ItemList = items
+	log.Printf("[handler] merged %d consecutive messages (%d images) from %s", len(batch), len(imageItems), first.msg.FromUserID)
 	return merged
 }
 
@@ -1010,6 +1133,10 @@ func chatKey(client *ilink.Client, userID string) string {
 
 // handleMessage processes one already queued incoming message.
 func (h *Handler) handleMessage(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage) {
+	h.handleMessageBatch(ctx, client, msg, nil)
+}
+
+func (h *Handler) handleMessageBatch(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, sourceMsgs []ilink.WeixinMessage) {
 	// Access gate: applies before any per-type handling (text, image, video,
 	// file) so a refused user can't reach an agent via any message kind.
 	if !config.IsOwner(msg.FromUserID) && !h.checkAccess(msg.FromUserID) {
@@ -1032,12 +1159,14 @@ func (h *Handler) handleMessage(ctx context.Context, client *ilink.Client, msg i
 			text = voiceText
 		}
 	}
-	if text == "" {
-		// Check for image message — forward to agent for processing.
-		if img := extractImage(msg); img != nil {
-			h.handleImageMessage(ctx, client, msg, img)
+	if images := extractImages(msg); len(images) > 0 {
+		fallbackText, handled := h.handleImagesMessage(ctx, client, msg, images, text, sourceMsgs)
+		if handled {
 			return
 		}
+		text = fallbackText
+	}
+	if text == "" {
 		if video := extractVideo(msg); video != nil {
 			h.handleStoredMediaMessage(ctx, client, msg, "video", "", video.Media)
 			return
@@ -2031,6 +2160,16 @@ func extractImage(msg ilink.WeixinMessage) *ilink.ImageItem {
 	return nil
 }
 
+func extractImages(msg ilink.WeixinMessage) []*ilink.ImageItem {
+	var images []*ilink.ImageItem
+	for _, item := range msg.ItemList {
+		if item.Type == ilink.ItemTypeImage && item.ImageItem != nil {
+			images = append(images, item.ImageItem)
+		}
+	}
+	return images
+}
+
 func extractVideo(msg ilink.WeixinMessage) *ilink.VideoItem {
 	for _, item := range msg.ItemList {
 		if item.Type == ilink.ItemTypeVideo && item.VideoItem != nil {
@@ -2060,84 +2199,166 @@ func extractVoiceText(msg ilink.WeixinMessage) string {
 
 // handleImageMessage downloads an image and forwards it to the agent for processing.
 func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, img *ilink.ImageItem) {
+	if img == nil {
+		return
+	}
+	h.handleImagesMessage(ctx, client, msg, []*ilink.ImageItem{img}, "", nil)
+}
+
+func (h *Handler) handleImagesMessage(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, images []*ilink.ImageItem, text string, sourceMsgs []ilink.WeixinMessage) (string, bool) {
 	clientID := NewClientID()
 	botID := client.BotID()
-	log.Printf("[handler] bot=%s received image from %s, downloading...", botID, msg.FromUserID)
+	log.Printf("[handler] bot=%s received %d image(s) from %s, downloading...", botID, len(images), msg.FromUserID)
 
 	ctx, stopFeedback := startTyping(ctx, client, msg.FromUserID, msg.ContextToken, typingRefreshInterval)
 	defer stopFeedback()
 
-	var data []byte
-	var err error
-	if img.URL != "" {
-		data, _, err = downloadFile(ctx, img.URL)
-	} else if img.Media != nil && img.Media.EncryptQueryParam != "" {
-		data, err = DownloadFileFromCDN(ctx, img.Media.EncryptQueryParam, img.Media.AESKey)
-	} else {
-		log.Printf("[handler] bot=%s image has no URL or media info from %s", botID, msg.FromUserID)
-		return
-	}
-	if err != nil {
-		log.Printf("[handler] bot=%s failed to download image from %s: %v", botID, msg.FromUserID, err)
-		return
+	var downloaded []*agent.ImageInput
+	failedCount := 0
+	for i, img := range images {
+		if img == nil {
+			failedCount++
+			continue
+		}
+		var data []byte
+		var err error
+		if img.URL != "" {
+			data, _, err = downloadFile(ctx, img.URL)
+		} else if img.Media != nil && (img.Media.FullURL != "" || img.Media.EncryptQueryParam != "") {
+			data, err = DownloadMediaFromCDN(ctx, img.Media, img.AESKey)
+		} else {
+			log.Printf("[handler] bot=%s image[%d] has no URL or media info from %s", botID, i, msg.FromUserID)
+			failedCount++
+			continue
+		}
+		if err != nil {
+			log.Printf("[handler] bot=%s failed to download image[%d] from %s: %v", botID, i, msg.FromUserID, err)
+			failedCount++
+			continue
+		}
+
+		mimeType := detectImageMime(data)
+		log.Printf("[handler] bot=%s downloaded image[%d] from %s (%d bytes, %s)", botID, i, msg.FromUserID, len(data), mimeType)
+
+		srcMsg := msg
+		if i < len(sourceMsgs) {
+			srcMsg = sourceMsgs[i]
+		}
+		if savedPath, err := saveInboundImage(defaultInboundImageDir(), msg.FromUserID, data); err != nil {
+			log.Printf("[handler] bot=%s failed to save inbound image[%d] from %s: %v", botID, i, msg.FromUserID, err)
+		} else {
+			persistInboundMedia(botID, srcMsg, "image", filepath.Base(savedPath), savedPath, int64(len(data)))
+		}
+
+		if h.saveDir != "" {
+			go h.handleImageSave(ctx, client, srcMsg, img)
+		}
+
+		downloaded = append(downloaded, &agent.ImageInput{
+			MimeType: mimeType,
+			Data:     data,
+		})
 	}
 
-	mimeType := detectImageMime(data)
-	log.Printf("[handler] bot=%s downloaded image from %s (%d bytes, %s)", botID, msg.FromUserID, len(data), mimeType)
-
-	if savedPath, err := saveInboundImage(defaultInboundImageDir(), msg.FromUserID, data); err != nil {
-		log.Printf("[handler] bot=%s failed to save inbound image from %s: %v", botID, msg.FromUserID, err)
-	} else {
-		persistInboundMedia(botID, msg, "image", filepath.Base(savedPath), savedPath, int64(len(data)))
-	}
-
-	if h.saveDir != "" {
-		go h.handleImageSave(ctx, client, msg, img)
+	if len(downloaded) == 0 {
+		if text == "" {
+			return "", true
+		}
+		if failedCount > 0 {
+			return fmt.Sprintf("%s\n[注：同批次另有 %d 张图片下载失败]", text, failedCount), false
+		}
+		return text, false
 	}
 
 	h.contextTokens.Store(msg.FromUserID, msg.ContextToken)
+
+	if !h.consumeQuota(msg.FromUserID) {
+		finishProcessingNotice(ctx)
+		if err := SendTextReply(ctx, client, msg.FromUserID, quotaExceededReply(), msg.ContextToken, clientID); err != nil {
+			log.Printf("[handler] failed to send quota reply to %s: %v", msg.FromUserID, err)
+		}
+		return "", true
+	}
 
 	wait, ok := h.tryBeginChat(chatKey(client, msg.FromUserID))
 	if !ok {
 		log.Printf("[handler] image handling is busy for %s, sending busy notice", msg.FromUserID)
 		finishProcessingNotice(ctx)
 		SendTextReply(ctx, client, msg.FromUserID, agentBusyReply(wait), msg.ContextToken, clientID)
-		return
+		return "", true
 	}
 	defer h.endChat(chatKey(client, msg.FromUserID))
 
 	agentName, ag, selected := h.selectedAgent(msg.FromUserID)
+	var err error
 	if ag == nil && selected {
 		ag, err = h.getAgent(ctx, agentName)
 		if err != nil {
 			log.Printf("[handler] bot=%s selected agent %q not available for image from %s: %v", botID, agentName, msg.FromUserID, err)
 			finishProcessingNotice(ctx)
 			SendTextReply(ctx, client, msg.FromUserID, agentFailureReply(agentName, err), msg.ContextToken, clientID)
-			return
+			return "", true
 		}
 	}
 	if ag == nil {
 		log.Printf("[handler] bot=%s no agent ready, sending recovery notice for image from %s", botID, msg.FromUserID)
 		finishProcessingNotice(ctx)
 		SendTextReply(ctx, client, msg.FromUserID, agentRecoveringReply(), msg.ContextToken, clientID)
-		return
+		return "", true
+	}
+
+	var prompt string
+	if text != "" {
+		prompt = withQuotedContext(ctx, client, msg.FromUserID, text)
+		prompt = h.withPendingMediaContext(client, msg.FromUserID, prompt, agentName == defaultNonOwnerAgentName)
+	} else if len(downloaded) == 1 && failedCount == 0 {
+		prompt = "请识别并描述这张图片的内容。"
+	} else {
+		prompt = fmt.Sprintf("请按顺序识别并综合分析这 %d 张图片的内容。", len(downloaded))
+	}
+	if failedCount > 0 {
+		prompt += fmt.Sprintf("\n[注：同批次另有 %d 张图片下载失败]", failedCount)
 	}
 
 	var reply string
 	var elapsed time.Duration
-	if imgAgent, ok := ag.(agent.ImageChatAgent); ok {
+	if len(downloaded) > 1 {
+		if multiAg, ok := ag.(agent.MultiImageChatAgent); ok {
+			if err := h.prepareConversation(ag, agentName, msg.FromUserID); err != nil {
+				log.Printf("[handler] refused multi-image turn: %v", err)
+				finishProcessingNotice(ctx)
+				SendTextReply(ctx, client, msg.FromUserID, agentFailureReply(agentName, err), msg.ContextToken, clientID)
+				return "", true
+			}
+			log.Printf("[handler] bot=%s sending %d images to agent via ChatWithImages for %s", botID, len(downloaded), msg.FromUserID)
+			start := time.Now()
+			reply, err = multiAg.ChatWithImages(ctx, msg.FromUserID, prompt, downloaded)
+			elapsed = time.Since(start)
+		} else if imgAgent, ok := ag.(agent.ImageChatAgent); ok {
+			if err := h.prepareConversation(ag, agentName, msg.FromUserID); err != nil {
+				log.Printf("[handler] refused image turn: %v", err)
+				finishProcessingNotice(ctx)
+				SendTextReply(ctx, client, msg.FromUserID, agentFailureReply(agentName, err), msg.ContextToken, clientID)
+				return "", true
+			}
+			fallbackPrompt := fmt.Sprintf("%s\n[注：当前 agent 仅支持单图，已附上第 1 张，其余 %d 张未能传入]", prompt, len(downloaded)-1)
+			log.Printf("[handler] bot=%s agent lacks MultiImageChatAgent, sending first image via ChatWithImage for %s", botID, msg.FromUserID)
+			start := time.Now()
+			reply, err = imgAgent.ChatWithImage(ctx, msg.FromUserID, fallbackPrompt, downloaded[0])
+			elapsed = time.Since(start)
+		} else {
+			reply, elapsed, err = h.chatWithAgent(ctx, client, ag, agentName, msg.FromUserID, fmt.Sprintf("[用户发送了 %d 张图片，但当前 agent 不支持图片处理]", len(downloaded)))
+		}
+	} else if imgAgent, ok := ag.(agent.ImageChatAgent); ok {
 		if err := h.prepareConversation(ag, agentName, msg.FromUserID); err != nil {
 			log.Printf("[handler] refused image turn: %v", err)
 			finishProcessingNotice(ctx)
 			SendTextReply(ctx, client, msg.FromUserID, agentFailureReply(agentName, err), msg.ContextToken, clientID)
-			return
+			return "", true
 		}
 		log.Printf("[handler] bot=%s sending image to agent via ChatWithImage for %s", botID, msg.FromUserID)
 		start := time.Now()
-		reply, err = imgAgent.ChatWithImage(ctx, msg.FromUserID, "请识别并描述这张图片的内容。", &agent.ImageInput{
-			MimeType: mimeType,
-			Data:     data,
-		})
+		reply, err = imgAgent.ChatWithImage(ctx, msg.FromUserID, prompt, downloaded[0])
 		elapsed = time.Since(start)
 	} else {
 		reply, elapsed, err = h.chatWithAgent(ctx, client, ag, agentName, msg.FromUserID, "[用户发送了一张图片，但当前 agent 不支持图片处理]")
@@ -2147,17 +2368,18 @@ func (h *Handler) handleImageMessage(ctx context.Context, client *ilink.Client, 
 	}
 
 	h.sendReplyWithMedia(ctx, client, msg, agentName, reply, clientID, elapsed)
+	return "", true
 }
 
 func (h *Handler) handleStoredMediaMessage(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, kind, fileName string, media *ilink.MediaInfo) {
 	botID := client.BotID()
 	log.Printf("[handler] bot=%s received %s from %s, downloading...", botID, kind, msg.FromUserID)
 
-	if media == nil || media.EncryptQueryParam == "" {
+	if media == nil || (media.FullURL == "" && media.EncryptQueryParam == "") {
 		log.Printf("[handler] bot=%s %s has no media info from %s", botID, kind, msg.FromUserID)
 		return
 	}
-	data, err := DownloadFileFromCDN(ctx, media.EncryptQueryParam, media.AESKey)
+	data, err := DownloadMediaFromCDN(ctx, media, "")
 	if err != nil {
 		log.Printf("[handler] bot=%s failed to download %s from %s: %v", botID, kind, msg.FromUserID, err)
 		return
@@ -2373,9 +2595,9 @@ func (h *Handler) handleImageSave(ctx context.Context, client *ilink.Client, msg
 	if img.URL != "" {
 		// Direct URL download
 		data, _, err = downloadFile(ctx, img.URL)
-	} else if img.Media != nil && img.Media.EncryptQueryParam != "" {
+	} else if img.Media != nil && (img.Media.FullURL != "" || img.Media.EncryptQueryParam != "") {
 		// CDN encrypted download
-		data, err = DownloadFileFromCDN(ctx, img.Media.EncryptQueryParam, img.Media.AESKey)
+		data, err = DownloadMediaFromCDN(ctx, img.Media, img.AESKey)
 	} else {
 		log.Printf("[handler] bot=%s image has no URL or media info from %s", botID, msg.FromUserID)
 		return
