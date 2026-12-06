@@ -137,3 +137,149 @@ func TestMonitorServerErrorWithZeroErrcodeDoesNotAdvanceCursor(t *testing.T) {
 		t.Fatalf("cursor = %q, want good-cursor", got)
 	}
 }
+
+func TestMonitorSkipsDuplicatePendingAndInterruptedMessages(t *testing.T) {
+	t.Run("duplicate delivery while pending preserves entry across restart", func(t *testing.T) {
+		syncPath := filepath.Join(t.TempDir(), "bot.sync.json")
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+
+		var polls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ilink/bot/msg/notifystart", "/ilink/bot/msg/notifystop":
+				w.Write([]byte(`{"ret":0}`))
+			case "/ilink/bot/getupdates":
+				n := polls.Add(1)
+				switch n {
+				case 1:
+					_ = json.NewEncoder(w).Encode(GetUpdatesResponse{
+						Ret:           0,
+						GetUpdatesBuf: "c1",
+						Msgs: []WeixinMessage{{
+							MessageID:    5001,
+							FromUserID:   "u1",
+							MessageType:  MessageTypeUser,
+							MessageState: MessageStateFinish,
+						}},
+					})
+				case 2:
+					_ = json.NewEncoder(w).Encode(GetUpdatesResponse{
+						Ret:           0,
+						GetUpdatesBuf: "c2",
+						Msgs: []WeixinMessage{{
+							MessageID:    5001,
+							FromUserID:   "u1",
+							MessageType:  MessageTypeUser,
+							MessageState: MessageStateFinish,
+						}},
+					})
+					go func() {
+						time.Sleep(20 * time.Millisecond)
+						cancel1()
+					}()
+				default:
+					w.Write([]byte(`{"ret":0}`))
+				}
+			}
+		}))
+		defer srv.Close()
+
+		client := NewClient(&Credentials{BotToken: "tok", ILinkBotID: "bot@im.bot", BaseURL: srv.URL})
+		var handled1 []MessageID
+		m1, err := newMonitorAt(client, func(_ context.Context, _ *Client, msg WeixinMessage) {
+			// Leave lease pending (neither started nor finished) to simulate queued work before restart.
+			handled1 = append(handled1, msg.MessageID)
+		}, syncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = m1.Run(ctx1)
+		if len(handled1) != 1 || handled1[0] != 5001 {
+			t.Fatalf("handled1 = %v, want [5001]", handled1)
+		}
+
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		var handled2 []MessageID
+		m2, err := newMonitorAt(client, func(ctx context.Context, _ *Client, msg WeixinMessage) {
+			handled2 = append(handled2, msg.MessageID)
+			LeaseFromContext(ctx).MarkStarted()
+			LeaseFromContext(ctx).MarkFinished()
+			cancel2()
+		}, syncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = m2.Run(ctx2)
+		if len(handled2) != 1 || handled2[0] != 5001 {
+			t.Fatalf("handled2 = %v, want [5001]", handled2)
+		}
+	})
+
+	t.Run("duplicate delivery after restart skips interrupted message and advances cursor", func(t *testing.T) {
+		syncPath := filepath.Join(t.TempDir(), "bot.sync.json")
+		j, err := NewInboundJournal(syncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leases, err := j.RecordBatch("c1", []WeixinMessage{{
+			MessageID:    5002,
+			FromUserID:   "u1",
+			MessageType:  MessageTypeUser,
+			MessageState: MessageStateFinish,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		leases[0].MarkStarted()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var polls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ilink/bot/msg/notifystart", "/ilink/bot/msg/notifystop":
+				w.Write([]byte(`{"ret":0}`))
+			case "/ilink/bot/getupdates":
+				if polls.Add(1) == 1 {
+					_ = json.NewEncoder(w).Encode(GetUpdatesResponse{
+						Ret:           0,
+						GetUpdatesBuf: "c2",
+						Msgs: []WeixinMessage{{
+							MessageID:    5002,
+							FromUserID:   "u1",
+							MessageType:  MessageTypeUser,
+							MessageState: MessageStateFinish,
+						}},
+					})
+					go func() {
+						time.Sleep(20 * time.Millisecond)
+						cancel()
+					}()
+					return
+				}
+				w.Write([]byte(`{"ret":0}`))
+			}
+		}))
+		defer srv.Close()
+
+		client := NewClient(&Credentials{BotToken: "tok", ILinkBotID: "bot@im.bot", BaseURL: srv.URL})
+		var handled []MessageID
+		m, err := newMonitorAt(client, func(_ context.Context, _ *Client, msg WeixinMessage) {
+			handled = append(handled, msg.MessageID)
+		}, syncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = m.Run(ctx)
+
+		if len(handled) != 0 {
+			t.Fatalf("handled = %v, want empty (interrupted duplicate must be skipped)", handled)
+		}
+		if got := m.journal.Cursor(); got != "c2" {
+			t.Fatalf("cursor = %q, want c2", got)
+		}
+	})
+}

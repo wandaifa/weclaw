@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1962,6 +1963,383 @@ func TestProcessQueuedMessageJournalLeaseTransitions(t *testing.T) {
 		}
 		if pending := reopened.Pending(); len(pending) != 1 || pending[0].Message.MessageID != 88 {
 			t.Fatalf("expected pending message 88 after pre-exec cancel, got %+v", pending)
+		}
+	})
+}
+
+type blockingChatAgent struct {
+	recordingAgent
+	startedOnce sync.Once
+	started     chan struct{}
+}
+
+func (a *blockingChatAgent) Chat(ctx context.Context, _ string, message string) (string, error) {
+	a.mu.Lock()
+	a.calls = append(a.calls, message)
+	a.mu.Unlock()
+	a.startedOnce.Do(func() { close(a.started) })
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func TestDuplicateDeliveryWithMonitorAndRestart(t *testing.T) {
+	owner := config.OwnerUserIDs()[0]
+	wantHelp := MarkdownToPlainText(buildHelpText(true))
+
+	t.Run("duplicate while queued does not drop pending message across restart", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+
+		blocker := &blockingChatAgent{started: make(chan struct{})}
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		ctx2, cancel2 := context.WithCancel(context.Background())
+
+		var (
+			phase        atomic.Int32
+			polls        atomic.Int32
+			mu           sync.Mutex
+			helpRequests int
+			delivered2   = make(chan struct{}, 1)
+		)
+		phase.Store(1)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ilink/bot/msg/notifystart", "/ilink/bot/msg/notifystop", "/ilink/bot/sendtyping":
+				_, _ = w.Write([]byte(`{"ret":0}`))
+			case "/ilink/bot/getconfig":
+				_, _ = w.Write([]byte(`{"ret":0,"typing_ticket":"tk"}`))
+			case "/ilink/bot/sendmessage":
+				var req ilink.SendMessageRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				text := ""
+				if len(req.Msg.ItemList) > 0 && req.Msg.ItemList[0].TextItem != nil {
+					text = req.Msg.ItemList[0].TextItem.Text
+				}
+				if text == wantHelp {
+					mu.Lock()
+					helpRequests++
+					mu.Unlock()
+					_, _ = w.Write([]byte(`{"ret":0}`))
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+					if phase.Load() == 2 {
+						select {
+						case delivered2 <- struct{}{}:
+						default:
+						}
+					}
+					return
+				}
+				_, _ = w.Write([]byte(`{"ret":0}`))
+			case "/ilink/bot/getupdates":
+				if phase.Load() == 1 {
+					n := polls.Add(1)
+					switch n {
+					case 1:
+						_ = json.NewEncoder(w).Encode(ilink.GetUpdatesResponse{
+							Ret:           0,
+							GetUpdatesBuf: "c1",
+							Msgs:          []ilink.WeixinMessage{newTestMessage(owner, "@codex block", 7001)},
+						})
+					case 2:
+						// Wait until blockingChatAgent is actively running so /help stays queued (pending).
+						select {
+						case <-blocker.started:
+						case <-r.Context().Done():
+							return
+						}
+						_ = json.NewEncoder(w).Encode(ilink.GetUpdatesResponse{
+							Ret:           0,
+							GetUpdatesBuf: "c2",
+							Msgs:          []ilink.WeixinMessage{newTestMessage(owner, "/help", 7002)},
+						})
+					case 3:
+						// Re-deliver same /help message ID while 7002 is still pending behind 7001.
+						_ = json.NewEncoder(w).Encode(ilink.GetUpdatesResponse{
+							Ret:           0,
+							GetUpdatesBuf: "c3",
+							Msgs:          []ilink.WeixinMessage{newTestMessage(owner, "/help", 7002)},
+						})
+						go func() {
+							time.Sleep(30 * time.Millisecond)
+							cancel1()
+						}()
+					default:
+						_, _ = w.Write([]byte(`{"ret":0}`))
+					}
+					return
+				}
+				// Phase 2: no new messages.
+				select {
+				case <-r.Context().Done():
+				case <-time.After(100 * time.Millisecond):
+					_, _ = w.Write([]byte(`{"ret":0}`))
+				}
+			}
+		}))
+		defer srv.Close()
+		defer cancel1()
+		defer cancel2()
+
+		client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot-dup-pending@im.bot", BaseURL: srv.URL})
+
+		h1 := newTestHandler()
+		h1.SetDefaultAgent("codex", blocker)
+		m1, err := ilink.NewMonitor(client, h1.HandleMessage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = m1.Run(ctx1)
+		h1.WaitForDrain(2 * time.Second)
+
+		mu.Lock()
+		beforeRestart := helpRequests
+		mu.Unlock()
+		if beforeRestart != 0 {
+			t.Fatalf("helpRequests before restart = %d, want 0", beforeRestart)
+		}
+
+		// Restart with a fresh handler and monitor reading the same sync journal.
+		phase.Store(2)
+		h2 := newTestHandler()
+		h2.SetDefaultAgent("codex", &recordingAgent{})
+		m2, err := ilink.NewMonitor(client, h2.HandleMessage)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done2 := make(chan struct{})
+		go func() {
+			defer close(done2)
+			_ = m2.Run(ctx2)
+		}()
+		defer func() {
+			cancel2()
+			<-done2
+			h2.WaitForDrain(2 * time.Second)
+		}()
+
+		select {
+		case <-delivered2:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for recovered /help reply after restart")
+		}
+		h2.WaitForDrain(2 * time.Second)
+		cancel2()
+		<-done2
+
+		mu.Lock()
+		total := helpRequests
+		mu.Unlock()
+		if total != 1 {
+			t.Fatalf("helpRequests across restart = %d, want 1", total)
+		}
+	})
+
+	t.Run("duplicate after restart does not resend reply for interrupted message", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		ctx2, cancel2 := context.WithCancel(context.Background())
+
+		var (
+			phase        atomic.Int32
+			polls1       atomic.Int32
+			polls2       atomic.Int32
+			mu           sync.Mutex
+			helpRequests int
+			ackBlocked   = make(chan struct{}, 1)
+		)
+		phase.Store(1)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ilink/bot/msg/notifystart", "/ilink/bot/msg/notifystop", "/ilink/bot/sendtyping":
+				_, _ = w.Write([]byte(`{"ret":0}`))
+			case "/ilink/bot/getconfig":
+				_, _ = w.Write([]byte(`{"ret":0,"typing_ticket":"tk"}`))
+			case "/ilink/bot/sendmessage":
+				var req ilink.SendMessageRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				text := ""
+				if len(req.Msg.ItemList) > 0 && req.Msg.ItemList[0].TextItem != nil {
+					text = req.Msg.ItemList[0].TextItem.Text
+				}
+				if text == wantHelp {
+					mu.Lock()
+					helpRequests++
+					mu.Unlock()
+					if phase.Load() == 1 {
+						// Simulate reply reaching WeChat while process 1 shuts down before ACK arrives.
+						select {
+						case ackBlocked <- struct{}{}:
+						default:
+						}
+						<-r.Context().Done()
+						return
+					}
+				}
+				_, _ = w.Write([]byte(`{"ret":0}`))
+			case "/ilink/bot/getupdates":
+				if phase.Load() == 1 {
+					if polls1.Add(1) == 1 {
+						_ = json.NewEncoder(w).Encode(ilink.GetUpdatesResponse{
+							Ret:           0,
+							GetUpdatesBuf: "c1",
+							Msgs:          []ilink.WeixinMessage{newTestMessage(owner, "/help", 8001)},
+						})
+						return
+					}
+					select {
+					case <-r.Context().Done():
+					case <-time.After(100 * time.Millisecond):
+						_, _ = w.Write([]byte(`{"ret":0}`))
+					}
+					return
+				}
+				if polls2.Add(1) == 1 {
+					_ = json.NewEncoder(w).Encode(ilink.GetUpdatesResponse{
+						Ret:           0,
+						GetUpdatesBuf: "c2",
+						Msgs:          []ilink.WeixinMessage{newTestMessage(owner, "/help", 8001)},
+					})
+					go func() {
+						time.Sleep(30 * time.Millisecond)
+						cancel2()
+					}()
+					return
+				}
+				select {
+				case <-r.Context().Done():
+				case <-time.After(100 * time.Millisecond):
+					_, _ = w.Write([]byte(`{"ret":0}`))
+				}
+			}
+		}))
+		defer srv.Close()
+		defer cancel1()
+		defer cancel2()
+
+		client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot-dup-interrupted@im.bot", BaseURL: srv.URL})
+
+		h1 := newTestHandler()
+		m1, err := ilink.NewMonitor(client, h1.HandleMessage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done1 := make(chan error, 1)
+		go func() { done1 <- m1.Run(ctx1) }()
+
+		select {
+		case <-ackBlocked:
+		case <-time.After(3 * time.Second):
+			cancel1()
+			<-done1
+			t.Fatal("timed out waiting for first /help sendmessage")
+		}
+		cancel1()
+		<-done1
+		h1.WaitForDrain(2 * time.Second)
+
+		phase.Store(2)
+		h2 := newTestHandler()
+		m2, err := ilink.NewMonitor(client, h2.HandleMessage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = m2.Run(ctx2)
+		h2.WaitForDrain(2 * time.Second)
+
+		mu.Lock()
+		total := helpRequests
+		mu.Unlock()
+		if total != 1 {
+			t.Fatalf("helpRequests across restart = %d, want 1", total)
+		}
+	})
+
+	t.Run("ignored non-finish message does not block later finish state", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		srv, sent := newFakeIlinkServer(t)
+		defer srv.Close()
+		client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot-gen-fin@im.bot", BaseURL: srv.URL})
+
+		syncPath := filepath.Join(t.TempDir(), "sync.json")
+		j, err := ilink.NewInboundJournal(syncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gen := newTestMessage(owner, "/help", 9001)
+		gen.MessageState = ilink.MessageStateGenerating
+		l1, err := j.RecordBatch("c1", []ilink.WeixinMessage{gen})
+		if err != nil || l1[0] == nil {
+			t.Fatalf("RecordBatch gen: leases=%+v err=%v", l1, err)
+		}
+
+		h := newTestHandler()
+		h.HandleMessage(ilink.WithMessageLease(context.Background(), l1[0]), client, gen)
+		h.waitForIdle()
+		if got := len(sent.snapshot()); got != 0 {
+			t.Fatalf("expected 0 replies for generating state, got %d", got)
+		}
+
+		fin := newTestMessage(owner, "/help", 9001)
+		l2, err := j.RecordBatch("c2", []ilink.WeixinMessage{fin})
+		if err != nil || l2[0] == nil {
+			t.Fatalf("RecordBatch fin after generating: leases=%+v err=%v", l2, err)
+		}
+		h.HandleMessage(ilink.WithMessageLease(context.Background(), l2[0]), client, fin)
+		h.waitForIdle()
+
+		got := sent.snapshot()
+		if len(got) != 1 || got[0] != wantHelp {
+			t.Fatalf("sent after finish = %q, want [%q]", got, wantHelp)
+		}
+	})
+
+	t.Run("direct duplicate HandleMessage call keeps pending lease intact", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		srv, _ := newFakeIlinkServer(t)
+		defer srv.Close()
+		client := ilink.NewClient(&ilink.Credentials{BotToken: "tok", ILinkBotID: "bot-direct-dup@im.bot", BaseURL: srv.URL})
+
+		syncPath := filepath.Join(t.TempDir(), "sync.json")
+		j, err := ilink.NewInboundJournal(syncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		blocker := &blockingChatAgent{started: make(chan struct{})}
+		h := newTestHandler()
+		h.SetDefaultAgent("codex", blocker)
+
+		m1 := newTestMessage(owner, "@codex block", 9101)
+		m2 := newTestMessage(owner, "/help", 9102)
+		leases, err := j.RecordBatch("c1", []ilink.WeixinMessage{m1, m2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		h.HandleMessage(ilink.WithMessageLease(ctx, leases[0]), client, m1)
+		<-blocker.started
+
+		// Queue m2 behind the running m1, then invoke HandleMessage again with a duplicate m2.
+		h.HandleMessage(ilink.WithMessageLease(ctx, leases[1]), client, m2)
+		h.HandleMessage(ilink.WithMessageLease(ctx, leases[1]), client, m2)
+
+		cancel()
+		h.WaitForDrain(2 * time.Second)
+
+		reopened, err := ilink.NewInboundJournal(syncPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending := reopened.Pending()
+		if len(pending) != 1 || pending[0].Message.MessageID != 9102 {
+			t.Fatalf("pending after duplicate HandleMessage = %+v, want message 9102", pending)
 		}
 	})
 }

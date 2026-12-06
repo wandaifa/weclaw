@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +20,8 @@ const (
 
 	interruptedMaxAge   = 7 * 24 * time.Hour
 	interruptedMaxCount = 50
+	finishedMaxAge      = 7 * 24 * time.Hour
+	finishedMaxCount    = 500
 )
 
 type journalEntry struct {
@@ -28,9 +31,15 @@ type journalEntry struct {
 	Message    WeixinMessage `json:"message"`
 }
 
+type finishedEntry struct {
+	ID         string `json:"id"`
+	FinishedAt int64  `json:"finished_at"`
+}
+
 type syncJournalData struct {
-	GetUpdatesBuf string         `json:"get_updates_buf"`
-	Entries       []journalEntry `json:"entries,omitempty"`
+	GetUpdatesBuf string          `json:"get_updates_buf"`
+	Entries       []journalEntry  `json:"entries,omitempty"`
+	Finished      []finishedEntry `json:"finished,omitempty"`
 }
 
 // PendingMessage pairs a persisted pending inbound message with its journal lease.
@@ -78,7 +87,11 @@ func NewInboundJournal(path string) (*InboundJournal, error) {
 			dirty = true
 		}
 	}
-	if pruned := pruneInterruptedEntries(&j.data.Entries, time.Now().Unix()); pruned {
+	now := time.Now().Unix()
+	if pruned := pruneInterruptedEntries(&j.data.Entries, now); pruned {
+		dirty = true
+	}
+	if pruned := pruneFinishedEntries(&j.data.Finished, now); pruned {
 		dirty = true
 	}
 	if dirty {
@@ -126,32 +139,50 @@ func (j *InboundJournal) RecordBatch(newCursor string, msgs []WeixinMessage) ([]
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
+	now := time.Now().Unix()
 	next := syncJournalData{
 		GetUpdatesBuf: j.data.GetUpdatesBuf,
 		Entries:       append([]journalEntry(nil), j.data.Entries...),
+		Finished:      append([]finishedEntry(nil), j.data.Finished...),
 	}
-	changed := false
+	changed := pruneFinishedEntries(&next.Finished, now)
 	if newCursor != "" && newCursor != next.GetUpdatesBuf {
 		next.GetUpdatesBuf = newCursor
 		changed = true
 	}
 
-	existing := make(map[string]string, len(next.Entries))
-	for _, e := range next.Entries {
-		existing[e.ID] = e.Status
+	existingIdx := make(map[string]int, len(next.Entries))
+	for i, e := range next.Entries {
+		existingIdx[e.ID] = i
 	}
+	finishedSet := make(map[string]struct{}, len(next.Finished))
+	for _, f := range next.Finished {
+		finishedSet[f.ID] = struct{}{}
+	}
+	batchLeaseIdx := make(map[string]int)
 
-	now := time.Now().Unix()
 	leases := make([]*MessageLease, len(msgs))
 	for i, msg := range msgs {
 		id := j.entryID(msg, now)
-		if status, exists := existing[id]; exists {
-			if status == journalPending {
+		if _, done := finishedSet[id]; done {
+			continue
+		}
+		if idx, exists := existingIdx[id]; exists {
+			if next.Entries[idx].Status == journalPending &&
+				next.Entries[idx].Message.MessageState != MessageStateFinish &&
+				msg.MessageState == MessageStateFinish {
+				next.Entries[idx].Message = msg
+				next.Entries[idx].ReceivedAt = now
+				if prevIdx, ok := batchLeaseIdx[id]; ok {
+					leases[prevIdx] = nil
+				}
 				leases[i] = &MessageLease{journal: j, id: id}
+				batchLeaseIdx[id] = i
+				changed = true
 			}
 			continue
 		}
-		existing[id] = journalPending
+		existingIdx[id] = len(next.Entries)
 		next.Entries = append(next.Entries, journalEntry{
 			ID:         id,
 			Status:     journalPending,
@@ -159,6 +190,7 @@ func (j *InboundJournal) RecordBatch(newCursor string, msgs []WeixinMessage) ([]
 			Message:    msg,
 		})
 		leases[i] = &MessageLease{journal: j, id: id}
+		batchLeaseIdx[id] = i
 		changed = true
 	}
 
@@ -182,6 +214,7 @@ func (j *InboundJournal) ResetCursor() error {
 	next := syncJournalData{
 		GetUpdatesBuf: "",
 		Entries:       append([]journalEntry(nil), j.data.Entries...),
+		Finished:      append([]finishedEntry(nil), j.data.Finished...),
 	}
 	if err := j.saveLocked(next); err != nil {
 		return err
@@ -210,7 +243,11 @@ func (j *InboundJournal) MarkStarted(id string) error {
 	if !changed {
 		return nil
 	}
-	next := syncJournalData{GetUpdatesBuf: j.data.GetUpdatesBuf, Entries: nextEntries}
+	next := syncJournalData{
+		GetUpdatesBuf: j.data.GetUpdatesBuf,
+		Entries:       nextEntries,
+		Finished:      append([]finishedEntry(nil), j.data.Finished...),
+	}
 	if err := j.saveLocked(next); err != nil {
 		return err
 	}
@@ -218,7 +255,8 @@ func (j *InboundJournal) MarkStarted(id string) error {
 	return nil
 }
 
-// MarkFinished removes a completed or ignored entry from the journal.
+// MarkFinished removes a completed or overloaded entry from active entries
+// and records msg:<id> entries in the persistent finished dedup set.
 func (j *InboundJournal) MarkFinished(id string) error {
 	if id == "" {
 		return nil
@@ -238,7 +276,62 @@ func (j *InboundJournal) MarkFinished(id string) error {
 	if !removed {
 		return nil
 	}
-	next := syncJournalData{GetUpdatesBuf: j.data.GetUpdatesBuf, Entries: nextEntries}
+
+	nextFinished := append([]finishedEntry(nil), j.data.Finished...)
+	now := time.Now().Unix()
+	if strings.HasPrefix(id, "msg:") {
+		exists := false
+		for _, f := range nextFinished {
+			if f.ID == id {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			nextFinished = append(nextFinished, finishedEntry{ID: id, FinishedAt: now})
+		}
+	}
+	pruneFinishedEntries(&nextFinished, now)
+
+	next := syncJournalData{
+		GetUpdatesBuf: j.data.GetUpdatesBuf,
+		Entries:       nextEntries,
+		Finished:      nextFinished,
+	}
+	if err := j.saveLocked(next); err != nil {
+		return err
+	}
+	j.data = next
+	return nil
+}
+
+// MarkIgnored removes an ignored entry (non-user or non-finish state) from
+// active entries without recording it in the finished dedup set so a later
+// terminal message with the same MessageID can still be accepted.
+func (j *InboundJournal) MarkIgnored(id string) error {
+	if id == "" {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	nextEntries := make([]journalEntry, 0, len(j.data.Entries))
+	removed := false
+	for _, entry := range j.data.Entries {
+		if entry.ID == id {
+			removed = true
+			continue
+		}
+		nextEntries = append(nextEntries, entry)
+	}
+	if !removed {
+		return nil
+	}
+	next := syncJournalData{
+		GetUpdatesBuf: j.data.GetUpdatesBuf,
+		Entries:       nextEntries,
+		Finished:      append([]finishedEntry(nil), j.data.Finished...),
+	}
 	if err := j.saveLocked(next); err != nil {
 		return err
 	}
@@ -267,7 +360,11 @@ func (j *InboundJournal) MarkInterrupted(id string) error {
 		return nil
 	}
 	pruneInterruptedEntries(&nextEntries, time.Now().Unix())
-	next := syncJournalData{GetUpdatesBuf: j.data.GetUpdatesBuf, Entries: nextEntries}
+	next := syncJournalData{
+		GetUpdatesBuf: j.data.GetUpdatesBuf,
+		Entries:       nextEntries,
+		Finished:      append([]finishedEntry(nil), j.data.Finished...),
+	}
 	if err := j.saveLocked(next); err != nil {
 		return err
 	}
@@ -318,6 +415,30 @@ func pruneInterruptedEntries(entries *[]journalEntry, nowSec int64) bool {
 			trimmed = append(trimmed, e)
 		}
 		kept = trimmed
+	}
+
+	if changed {
+		*entries = kept
+	}
+	return changed
+}
+
+func pruneFinishedEntries(entries *[]finishedEntry, nowSec int64) bool {
+	cutoff := nowSec - int64(finishedMaxAge.Seconds())
+	kept := make([]finishedEntry, 0, len(*entries))
+	changed := false
+
+	for _, e := range *entries {
+		if e.FinishedAt > 0 && e.FinishedAt < cutoff {
+			changed = true
+			continue
+		}
+		kept = append(kept, e)
+	}
+
+	if len(kept) > finishedMaxCount {
+		kept = append([]finishedEntry(nil), kept[len(kept)-finishedMaxCount:]...)
+		changed = true
 	}
 
 	if changed {
@@ -388,13 +509,14 @@ func (l *MessageLease) MarkStarted() {
 	}
 }
 
-// MarkFinished removes the message from the pending/started journal.
+// MarkFinished removes the message from the pending/started journal and
+// records its completion for cross-restart deduplication.
 func (l *MessageLease) MarkFinished() {
 	if l == nil || l.journal == nil {
 		return
 	}
 	l.mu.Lock()
-	if l.state == "finished" || l.state == journalInterrupted {
+	if l.state == "finished" || l.state == "ignored" || l.state == journalInterrupted {
 		l.mu.Unlock()
 		return
 	}
@@ -406,13 +528,32 @@ func (l *MessageLease) MarkFinished() {
 	}
 }
 
+// MarkIgnored removes an ignored message from active entries without blocking
+// subsequent terminal messages that share the same MessageID.
+func (l *MessageLease) MarkIgnored() {
+	if l == nil || l.journal == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.state == "finished" || l.state == "ignored" || l.state == journalInterrupted {
+		l.mu.Unlock()
+		return
+	}
+	l.state = "ignored"
+	l.mu.Unlock()
+
+	if err := l.journal.MarkIgnored(l.id); err != nil {
+		log.Printf("[journal] failed to mark %s ignored: %v", l.id, err)
+	}
+}
+
 // MarkInterrupted records that an actively executing message was aborted on shutdown.
 func (l *MessageLease) MarkInterrupted() {
 	if l == nil || l.journal == nil {
 		return
 	}
 	l.mu.Lock()
-	if l.state == "finished" || l.state == journalInterrupted {
+	if l.state == "finished" || l.state == "ignored" || l.state == journalInterrupted {
 		l.mu.Unlock()
 		return
 	}

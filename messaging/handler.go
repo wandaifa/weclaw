@@ -806,11 +806,11 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 
 	// Only process user messages that are finished
 	if msg.MessageType != ilink.MessageTypeUser {
-		lease.MarkFinished()
+		lease.MarkIgnored()
 		return
 	}
 	if msg.MessageState != ilink.MessageStateFinish {
-		lease.MarkFinished()
+		lease.MarkIgnored()
 		return
 	}
 
@@ -818,7 +818,6 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	// (voice messages may trigger multiple finish-state updates)
 	if msg.MessageID != 0 {
 		if _, loaded := h.seenMsgs.LoadOrStore(msg.MessageID, time.Now()); loaded {
-			lease.MarkFinished()
 			return
 		}
 		// Clean up old entries periodically (fire-and-forget)

@@ -2,9 +2,11 @@
 
 ## 当前阶段
 
-本地定制微信桥接运行中；2026-10-07 新增 owner Codex 模型管理，配套后台在相邻 wx-clawbot 项目，完整功能历史见其 ROADMAP.md。版本 1.4.0，运行产物 bin/weclaw，默认 Agent 已切为 codex，已完成基于官方 `2.4.10`/`3.0.0-beta-1` 对齐的协议加固（扫码 PIN/重定向/`local_token_list`、CDN `full_url` 与停滞超时、`notifystart`/`notifystop`、`from_user_id` 对齐）、重启防丢入站日志（`InboundJournal`），以及多图与文字合并处理。整条引用用户消息已真机通过，用户消息的部分引用出现次数解析修复已部署，并于 2026-11-19 00:46 owner 微信真机验收通过。1.2.2 取证显示电脑版 4.2.0 固定样本未下发选区，手机端对相同 Bot 消息的短句于 2026-11-20 22:32 真机还原通过；旧手机长文案 MD5 未匹配仍待定位。
+本地定制微信桥接运行中；2026-10-07 新增 owner Codex 模型管理，配套后台在相邻 wx-clawbot 项目，完整功能历史见其 ROADMAP.md。版本 1.4.1，运行产物 bin/weclaw，默认 Agent 已切为 codex，已完成基于官方 `2.4.10`/`3.0.0-beta-1` 对齐的协议加固（扫码 PIN/重定向/`local_token_list`、CDN `full_url` 与停滞超时、`notifystart`/`notifystop`、`from_user_id` 对齐）、重启防丢入站日志（`InboundJournal` 含重复投递拦截与租约防误删），以及多图与文字合并处理。整条引用用户消息已真机通过，用户消息的部分引用出现次数解析修复已部署，并于 2026-11-19 00:46 owner 微信真机验收通过。1.2.2 取证显示电脑版 4.2.0 固定样本未下发选区，手机端对相同 Bot 消息的短句于 2026-11-20 22:32 真机还原通过；旧手机长文案 MD5 未匹配仍待定位。
 
 ## 已完成
+
+- 修复重复投递误删待处理租约与重启后二次回复（1.4.1）：`InboundJournal.RecordBatch` 对已处于 `pending`/`started`/`interrupted` 或持久化 `finished` 集合中的同 `MessageID` 消息不再重复签发 `MessageLease`（仅保留同 ID 从非终态到 `MessageStateFinish` 终态的升级，并清理过期的 `finished` 去重条目）；`Monitor.Run` 跳过 `nil` lease 的重复消息不进入派发；`Handler.HandleMessage` 对非用户或非终态消息改调 `lease.MarkIgnored()`，内存去重分支不再误删活跃租约，补齐单测与模拟端跨重启回归测试。
 
 - iLink 协议加固、重启防丢日志与多图文字合并（1.4.0）：补齐扫码登录 POST `get_bot_qrcode`（`local_token_list` + `--verify-pin`/`WECLAW_VERIFY_PIN`）及轮询状态（`need_verifycode`、`confirmed_but_need_verifycode`、`verify_code_blocked`、`scaned_but_redirect`、`binded_redirect`）；加固 CDN 入站媒体下载（优先 `full_url` 与 `image_item.aeskey`、兼容双格式 AES 密钥、30s 无数据停滞超时）并对齐外发 `from_user_id`；新增 `InboundJournal` 原子保存游标与待处理消息以防重启丢信，接入 `notifystart`/`notifystop` 与轮询错误边界修复；新增 `MultiImageChatAgent` 并支持连续多图与文字在合并窗口内按序单轮发送（部分图片下载失败不阻断其余图片与文字，非 owner 维持严格隔离）。
 
@@ -47,6 +49,8 @@
 ## 阻塞
 
 ## 最近验证
+
+- 2026-12-06 21:11，1.4.1 修复提交前验证：定向竞态测试 `go test -race ./ilink/... ./messaging/... -count=1`（含新增生命周期去重、监控跳过重复消息及 4 项模拟微信端跨重启回归测试）全过，全量 `go test ./... -count=1` 全部 9 个测试包通过；经 `make deploy` 构建并部署上线，独立复验 `weclaw --version` 为 `1.4.1`，launchd 托管运行中（`ai.weclaw.bridge` PID 25077），`18011/health` 返回 HTTP 200。
 
 - 2026-12-06 10:34，1.4.0 全量竞态测试（`go test -race ./... -count=1`，全部 10 个包含新增登录/日志/监控/CDN/多图单测）通过，经 `make deploy` 部署上线；独立核验 `weclaw --version` 为 `1.4.0`，launchd 托管运行中（PID 65935），`18011/health` 返回 HTTP 200。
 

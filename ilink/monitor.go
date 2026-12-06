@@ -169,11 +169,11 @@ func (m *Monitor) Run(ctx context.Context) error {
 
 		// Dispatch messages synchronously in FIFO order; Handler enqueues onto per-chat queues without blocking.
 		for i, msg := range resp.Msgs {
-			var lease *MessageLease
-			if i < len(leases) {
-				lease = leases[i]
+			if i >= len(leases) || leases[i] == nil {
+				log.Printf("[monitor] bot=%s skipping duplicate inbound message id=%s", botID, msg.MessageID.String())
+				continue
 			}
-			msgCtx := WithMessageLease(ctx, lease)
+			msgCtx := WithMessageLease(ctx, leases[i])
 			logRefMsgProbe(botID, msg)
 			m.handler(msgCtx, m.client, msg)
 		}
