@@ -344,3 +344,64 @@ func TestCodexGeneratedImagePathsUsesGivenHomeNotRealHome(t *testing.T) {
 		t.Fatalf("codexGeneratedImagePaths(otherHome, thread-x) = %v, want empty", got)
 	}
 }
+
+func TestACPAgentBuildPromptWithImagesPreservesOrder(t *testing.T) {
+	a := NewACPAgent(ACPAgentConfig{})
+	entries := a.buildPromptWithImages("逐项核对", []*ImageInput{
+		{MimeType: "image/png", Data: []byte("p1")},
+		{MimeType: "image/jpeg", Data: []byte("p2")},
+	})
+	if len(entries) != 3 {
+		t.Fatalf("entries len = %d, want 3", len(entries))
+	}
+	if entries[0].Type != "image" || entries[0].MimeType != "image/png" ||
+		entries[1].Type != "image" || entries[1].MimeType != "image/jpeg" ||
+		entries[2].Type != "text" || entries[2].Text != "逐项核对" {
+		t.Fatalf("entries = %+v", entries)
+	}
+}
+
+func TestACPAgentCodexChatWithImagesSendsAllImagesInOrder(t *testing.T) {
+	a := NewACPAgent(ACPAgentConfig{})
+	a.protocol = protocolCodexAppServer
+	a.started = true
+	a.threads["conv-1"] = "thread-1"
+
+	var captured []codexUserInput
+	a.rpcCall = func(_ context.Context, method string, params interface{}) (json.RawMessage, error) {
+		if method != "turn/start" {
+			t.Fatalf("unexpected method %q", method)
+		}
+		raw, _ := json.Marshal(params)
+		var turn struct {
+			Input []codexUserInput `json:"input"`
+		}
+		if err := json.Unmarshal(raw, &turn); err != nil {
+			t.Fatal(err)
+		}
+		captured = turn.Input
+		a.dispatchToTurnCh("thread-1", &codexTurnEvent{Text: "全部核对完成"})
+		a.dispatchToTurnCh("thread-1", &codexTurnEvent{Kind: "completed"})
+		return json.RawMessage(`{"turn":{"id":"turn-1"}}`), nil
+	}
+
+	got, err := a.ChatWithImages(context.Background(), "conv-1", "逐项核对", []*ImageInput{
+		{MimeType: "image/png", Data: []byte("one")},
+		{MimeType: "image/webp", Data: []byte("two")},
+	})
+	if err != nil || got != "全部核对完成" {
+		t.Fatalf("got=%q err=%v", got, err)
+	}
+	if len(captured) != 3 {
+		t.Fatalf("captured len = %d, want 3 (%+v)", len(captured), captured)
+	}
+	if captured[0].Type != "image" || !strings.HasPrefix(captured[0].URL, "data:image/png;base64,") {
+		t.Fatalf("input[0] = %+v", captured[0])
+	}
+	if captured[1].Type != "image" || !strings.HasPrefix(captured[1].URL, "data:image/webp;base64,") {
+		t.Fatalf("input[1] = %+v", captured[1])
+	}
+	if captured[2].Type != "text" || captured[2].Text != "逐项核对" {
+		t.Fatalf("input[2] = %+v", captured[2])
+	}
+}

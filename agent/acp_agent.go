@@ -57,6 +57,8 @@ type ACPAgent struct {
 	rpcCall func(ctx context.Context, method string, params interface{}) (json.RawMessage, error)
 }
 
+var _ MultiImageChatAgent = (*ACPAgent)(nil)
+
 // ACPAgentConfig holds configuration for the ACP agent.
 type ACPAgentConfig struct {
 	Command              string   // path to ACP agent binary (claude-agent-acp, codex-acp, cursor agent, etc.)
@@ -640,8 +642,18 @@ func (a *ACPAgent) Chat(ctx context.Context, conversationID string, message stri
 
 // buildPrompt constructs prompt entries from text and optional image.
 func (a *ACPAgent) buildPrompt(message string, image *ImageInput) []promptEntry {
+	if image == nil {
+		return a.buildPromptWithImages(message, nil)
+	}
+	return a.buildPromptWithImages(message, []*ImageInput{image})
+}
+
+func (a *ACPAgent) buildPromptWithImages(message string, images []*ImageInput) []promptEntry {
 	var entries []promptEntry
-	if image != nil {
+	for _, image := range images {
+		if image == nil || len(image.Data) == 0 {
+			continue
+		}
 		entries = append(entries, promptEntry{
 			Type:     "image",
 			Data:     base64.StdEncoding.EncodeToString(image.Data),
@@ -656,29 +668,48 @@ func (a *ACPAgent) buildPrompt(message string, image *ImageInput) []promptEntry 
 
 // ChatWithImage sends a message with an image to the agent.
 func (a *ACPAgent) ChatWithImage(ctx context.Context, conversationID string, message string, image *ImageInput) (string, error) {
+	if image == nil || len(image.Data) == 0 {
+		return a.ChatWithImages(ctx, conversationID, message, nil)
+	}
+	return a.ChatWithImages(ctx, conversationID, message, []*ImageInput{image})
+}
+
+// ChatWithImages sends a message with one or more images to the agent.
+func (a *ACPAgent) ChatWithImages(ctx context.Context, conversationID string, message string, images []*ImageInput) (string, error) {
 	if !a.started {
 		if err := a.Start(ctx); err != nil {
 			return "", err
 		}
 	}
 
+	var validImages []*ImageInput
+	for _, img := range images {
+		if img != nil && len(img.Data) > 0 {
+			validImages = append(validImages, img)
+		}
+	}
+
 	if a.protocol == protocolCodexAppServer {
-		if image == nil || len(image.Data) == 0 {
+		if len(validImages) == 0 {
 			return a.chatCodexAppServer(ctx, conversationID, message)
 		}
-		imageURL := fmt.Sprintf("data:%s;base64,%s", image.MimeType, base64.StdEncoding.EncodeToString(image.Data))
-		return a.chatCodexAppServerWithInput(ctx, conversationID, []codexUserInput{
-			{
+		inputs := make([]codexUserInput, 0, len(validImages)+1)
+		for _, img := range validImages {
+			imageURL := fmt.Sprintf("data:%s;base64,%s", img.MimeType, base64.StdEncoding.EncodeToString(img.Data))
+			inputs = append(inputs, codexUserInput{
 				Type:   "image",
 				URL:    imageURL,
 				Detail: "high",
-			},
-			{
+			})
+		}
+		if message != "" {
+			inputs = append(inputs, codexUserInput{
 				Type:         "text",
 				Text:         message,
 				TextElements: []interface{}{},
-			},
-		})
+			})
+		}
+		return a.chatCodexAppServerWithInput(ctx, conversationID, inputs)
 	}
 
 	sessionID, isNew, err := a.getOrCreateSession(ctx, conversationID)
@@ -703,7 +734,7 @@ func (a *ACPAgent) ChatWithImage(ctx context.Context, conversationID string, mes
 		a.notifyMu.Unlock()
 	}()
 
-	prompt := a.buildPrompt(message, image)
+	prompt := a.buildPromptWithImages(message, validImages)
 
 	type promptDoneMsg struct {
 		result json.RawMessage

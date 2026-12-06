@@ -43,6 +43,9 @@ var _ ModelConfigurableAgent = (*CLIAgent)(nil)
 // var _ ImageChatAgent = (*CLIAgent)(nil) guards ChatWithImage the same way.
 var _ ImageChatAgent = (*CLIAgent)(nil)
 
+// var _ MultiImageChatAgent = (*CLIAgent)(nil) guards ChatWithImages the same way.
+var _ MultiImageChatAgent = (*CLIAgent)(nil)
+
 // CLIAgentConfig holds configuration for a CLI agent.
 type CLIAgentConfig struct {
 	Name         string            // agent name for logging, e.g. "claude", "codex"
@@ -227,18 +230,36 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 // owner's real CLAUDE.md — exactly the class of incident this project's
 // isolation work exists to prevent.
 func (a *CLIAgent) ChatWithImage(ctx context.Context, conversationID string, message string, image *ImageInput) (string, error) {
+	if image == nil || len(image.Data) == 0 {
+		return a.ChatWithImages(ctx, conversationID, message, nil)
+	}
+	return a.ChatWithImages(ctx, conversationID, message, []*ImageInput{image})
+}
+
+// ChatWithImages sends one or more images (plus accompanying text) to claude via stream-json stdin.
+func (a *CLIAgent) ChatWithImages(ctx context.Context, conversationID string, message string, images []*ImageInput) (string, error) {
+	var validImages []*ImageInput
+	for _, img := range images {
+		if img != nil && len(img.Data) > 0 {
+			validImages = append(validImages, img)
+		}
+	}
+	if len(validImages) == 0 {
+		return a.Chat(ctx, conversationID, message)
+	}
+
 	override, model, policyHash, sessionID, hasSession := a.prepareClaudeTurn(conversationID)
 
 	args := buildClaudeImageArgs(model, a.systemPrompt, a.args, override, sessionID, hasSession)
-	stdinPayload, err := buildClaudeImageStdin(message, image)
+	stdinPayload, err := buildClaudeImagesStdin(message, validImages)
 	if err != nil {
 		return "", err
 	}
 
 	if hasSession {
-		log.Printf("[cli] resuming session for image turn (command=%s, session=%s, conversation=%s)", a.command, sessionID, conversationID)
+		log.Printf("[cli] resuming session for image turn (command=%s, session=%s, conversation=%s, images=%d)", a.command, sessionID, conversationID, len(validImages))
 	} else {
-		log.Printf("[cli] starting new conversation for image turn (command=%s, conversation=%s)", a.command, conversationID)
+		log.Printf("[cli] starting new conversation for image turn (command=%s, conversation=%s, images=%d)", a.command, conversationID, len(validImages))
 	}
 
 	reply, err := a.runClaudeStreamJSON(ctx, conversationID, policyHash, args, stdinPayload)
@@ -472,16 +493,33 @@ type claudeImageSource struct {
 // claude's stdin for an image turn: message text plus the image, base64
 // encoded. Pure function so it's testable without spawning a real process.
 func buildClaudeImageStdin(message string, image *ImageInput) (string, error) {
+	if image == nil {
+		return buildClaudeImagesStdin(message, nil)
+	}
+	return buildClaudeImagesStdin(message, []*ImageInput{image})
+}
+
+func buildClaudeImagesStdin(message string, images []*ImageInput) (string, error) {
 	msg := claudeImageStdinMessage{Type: "user"}
 	msg.Message.Role = "user"
-	msg.Message.Content = []claudeImageContentBlock{
-		{Type: "text", Text: message},
-		{Type: "image", Source: &claudeImageSource{
-			Type:      "base64",
-			MediaType: image.MimeType,
-			Data:      base64.StdEncoding.EncodeToString(image.Data),
-		}},
+	content := make([]claudeImageContentBlock, 0, len(images)+1)
+	if message != "" {
+		content = append(content, claudeImageContentBlock{Type: "text", Text: message})
 	}
+	for _, image := range images {
+		if image == nil || len(image.Data) == 0 {
+			continue
+		}
+		content = append(content, claudeImageContentBlock{
+			Type: "image",
+			Source: &claudeImageSource{
+				Type:      "base64",
+				MediaType: image.MimeType,
+				Data:      base64.StdEncoding.EncodeToString(image.Data),
+			},
+		})
+	}
+	msg.Message.Content = content
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return "", fmt.Errorf("marshal claude image stdin message: %w", err)

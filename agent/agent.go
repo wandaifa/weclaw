@@ -217,3 +217,9 @@ type ImageChatAgent interface {
 	Agent
 	ChatWithImage(ctx context.Context, conversationID string, message string, image *ImageInput) (string, error)
 }
+
+// MultiImageChatAgent is implemented by agents that can process multiple images in one turn.
+type MultiImageChatAgent interface {
+	ImageChatAgent
+	ChatWithImages(ctx context.Context, conversationID string, message string, images []*ImageInput) (string, error)
+}

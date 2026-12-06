@@ -189,3 +189,36 @@ func TestCLIAgentSetModelConfigUpdatesModelUsedByNextSpawn(t *testing.T) {
 		t.Fatalf("model = %q, want opus", got)
 	}
 }
+
+func TestBuildClaudeImagesStdinIncludesTextAndAllImagesInOrder(t *testing.T) {
+	got, err := buildClaudeImagesStdin("对比这两张图", []*ImageInput{
+		{MimeType: "image/png", Data: []byte("img-1")},
+		nil,
+		{MimeType: "image/jpeg", Data: []byte("img-2")},
+	})
+	if err != nil {
+		t.Fatalf("buildClaudeImagesStdin: %v", err)
+	}
+	var decoded struct {
+		Message struct {
+			Content []claudeImageContentBlock `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(got)), &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(decoded.Message.Content) != 3 {
+		t.Fatalf("content len = %d, want 3 (1 text + 2 images)", len(decoded.Message.Content))
+	}
+	if decoded.Message.Content[0].Text != "对比这两张图" {
+		t.Fatalf("text = %q", decoded.Message.Content[0].Text)
+	}
+	if decoded.Message.Content[1].Source.MediaType != "image/png" ||
+		decoded.Message.Content[1].Source.Data != base64.StdEncoding.EncodeToString([]byte("img-1")) {
+		t.Fatalf("first image = %+v", decoded.Message.Content[1])
+	}
+	if decoded.Message.Content[2].Source.MediaType != "image/jpeg" ||
+		decoded.Message.Content[2].Source.Data != base64.StdEncoding.EncodeToString([]byte("img-2")) {
+		t.Fatalf("second image = %+v", decoded.Message.Content[2])
+	}
+}
