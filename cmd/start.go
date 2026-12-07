@@ -632,14 +632,10 @@ func runStart(cmd *cobra.Command, args []string) error {
 			Replaced: result.Replaced,
 		}, nil
 	})
-	apiServer.SetTerminalResultController(func(ctx context.Context, clients []*ilink.Client, req terminal.ResultNotification) (string, error) {
-		botID, userID, ok := terminalMgr.LookupBoundOwner(req.SessionID)
-		if !ok {
-			return "ignored", nil
-		}
+	sendResult := func(ctx context.Context, clients []*ilink.Client, req terminal.ResultNotification, botID, userID string) error {
 		client, err := ilink.SelectClient(clients, botID)
 		if err != nil {
-			return "", err
+			return err
 		}
 		contextToken, tokenErr := messaging.LatestInboundContextToken(ctx, client.BotID(), userID)
 		if tokenErr != nil {
@@ -648,9 +644,43 @@ func runStart(cmd *cobra.Command, args []string) error {
 		}
 		reply := messaging.FormatTerminalResult(req)
 		if err := messaging.SendTextReply(ctx, client, userID, reply, contextToken, "", messaging.ReplyMeta{Agent: "terminal", RawMarkdown: true}); err != nil {
-			return "", err
+			return err
 		}
-		return "sent", nil
+		if req.Source == "codex" {
+			log.Printf("[terminal] reply sent time_ms=%d request=%.8s", time.Now().UnixMilli(), req.RequestID)
+		}
+		return nil
+	}
+	serviceCtx := ctx
+	apiServer.SetTerminalResultController(func(ctx context.Context, clients []*ilink.Client, req terminal.ResultNotification) (string, error) {
+		if req.Source == "codex" {
+			queued := terminalMgr.QueueCodexStop(serviceCtx, req, func(ctx context.Context, botID, userID string) error {
+				return sendResult(ctx, clients, req, botID, userID)
+			})
+			if queued {
+				return "accepted", nil
+			}
+			return "ignored", nil
+		}
+		var botID, userID string
+		var ok bool
+		switch req.Source {
+		case "codex-submit", "codex-cancel":
+			var err error
+			botID, userID, ok, err = terminalMgr.HandleCodexHook(req)
+			if err != nil {
+				return "", err
+			}
+			if !ok && botID != "" {
+				return "accepted", nil
+			}
+		default:
+			botID, userID, ok = terminalMgr.LookupBoundOwner(req.SessionID)
+		}
+		if !ok {
+			return "ignored", nil
+		}
+		return "sent", sendResult(ctx, clients, req, botID, userID)
 	})
 	go func() {
 		if err := apiServer.Run(ctx); err != nil {
