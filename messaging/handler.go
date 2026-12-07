@@ -2219,17 +2219,7 @@ func (h *Handler) handleImagesMessage(ctx context.Context, client *ilink.Client,
 			failedCount++
 			continue
 		}
-		var data []byte
-		var err error
-		if img.URL != "" {
-			data, _, err = downloadFile(ctx, img.URL)
-		} else if img.Media != nil && (img.Media.FullURL != "" || img.Media.EncryptQueryParam != "") {
-			data, err = DownloadMediaFromCDN(ctx, img.Media, img.AESKey)
-		} else {
-			log.Printf("[handler] bot=%s image[%d] has no URL or media info from %s", botID, i, msg.FromUserID)
-			failedCount++
-			continue
-		}
+		data, err := downloadInboundImage(ctx, img)
 		if err != nil {
 			log.Printf("[handler] bot=%s failed to download image[%d] from %s: %v", botID, i, msg.FromUserID, err)
 			failedCount++
@@ -2250,7 +2240,7 @@ func (h *Handler) handleImagesMessage(ctx context.Context, client *ilink.Client,
 		}
 
 		if h.saveDir != "" {
-			go h.handleImageSave(ctx, client, srcMsg, img)
+			go h.handleImageSave(ctx, client, srcMsg, data)
 		}
 
 		downloaded = append(downloaded, &agent.ImageInput{
@@ -2442,26 +2432,36 @@ func (h *Handler) withPendingMediaContext(client *ilink.Client, userID, text str
 }
 
 func saveInboundImage(dir, userID string, data []byte) (string, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
+	pattern := time.Now().Format("20060102-150405.000") + "-" + safeFileToken(userID) + "-*" + detectImageExt(data)
+	return writeUniqueMedia(dir, pattern, data)
+}
+
+func downloadInboundImage(ctx context.Context, img *ilink.ImageItem) ([]byte, error) {
+	if img.URL != "" {
+		data, _, err := downloadFile(ctx, img.URL)
+		return data, err
 	}
-	ts := time.Now().Format("20060102-150405")
-	fileName := fmt.Sprintf("%s-%s%s", ts, safeFileToken(userID), detectImageExt(data))
-	filePath := filepath.Join(dir, fileName)
-	if err := os.WriteFile(filePath, data, 0o644); err != nil {
-		return "", err
+	if img.Media != nil && (img.Media.FullURL != "" || img.Media.EncryptQueryParam != "") {
+		return DownloadMediaFromCDN(ctx, img.Media, img.AESKey)
 	}
-	log.Printf("[handler] saved inbound image from %s to %s (%d bytes)", userID, filePath, len(data))
-	return filePath, nil
+	return nil, errors.New("图片缺少下载地址")
 }
 
 func saveInboundMedia(dir, userID, kind, fileName string, data []byte, contentType string) (string, error) {
+	ts := time.Now().Format("20060102-150405")
+	name := safeInboundMediaName(fileName, kind, contentType)
+	path, err := writeUniqueMedia(dir, fmt.Sprintf("%s-%s-*-%s", ts, safeFileToken(userID), name), data)
+	if err == nil {
+		log.Printf("[handler] saved inbound %s from %s to %s (%d bytes)", kind, userID, path, len(data))
+	}
+	return path, err
+}
+
+func writeUniqueMedia(dir, pattern string, data []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	ts := time.Now().Format("20060102-150405")
-	name := safeInboundMediaName(fileName, kind, contentType)
-	file, err := os.CreateTemp(dir, fmt.Sprintf("%s-%s-*-%s", ts, safeFileToken(userID), name))
+	file, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return "", err
 	}
@@ -2472,7 +2472,6 @@ func saveInboundMedia(dir, userID, kind, fileName string, data []byte, contentTy
 		os.Remove(filePath)
 		return "", errors.Join(err, closeErr)
 	}
-	log.Printf("[handler] saved inbound %s from %s to %s (%d bytes)", kind, userID, filePath, len(data))
 	return filePath, nil
 }
 
@@ -2582,66 +2581,27 @@ func detectImageMime(data []byte) string {
 	return "image/jpeg"
 }
 
-func (h *Handler) handleImageSave(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, img *ilink.ImageItem) {
-	clientID := NewClientID()
-	botID := client.BotID()
-	log.Printf("[handler] bot=%s received image from %s, saving to %s", botID, msg.FromUserID, h.saveDir)
-
-	// Download image data
-	var data []byte
-	var err error
-
-	if img.URL != "" {
-		// Direct URL download
-		data, _, err = downloadFile(ctx, img.URL)
-	} else if img.Media != nil && (img.Media.FullURL != "" || img.Media.EncryptQueryParam != "") {
-		// CDN encrypted download
-		data, err = DownloadMediaFromCDN(ctx, img.Media, img.AESKey)
-	} else {
-		log.Printf("[handler] bot=%s image has no URL or media info from %s", botID, msg.FromUserID)
-		return
-	}
-
+func (h *Handler) archiveImage(data []byte) (string, error) {
+	pattern := time.Now().Format("20060102-150405.000") + "-*" + detectImageExt(data)
+	path, err := writeUniqueMedia(h.saveDir, pattern, data)
 	if err != nil {
-		log.Printf("[handler] bot=%s failed to download image from %s: %v", botID, msg.FromUserID, err)
-		reply := fmt.Sprintf("Failed to save image: %v", err)
-		_ = SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID)
-		return
+		return "", err
 	}
-
-	// Detect extension from content
-	ext := detectImageExt(data)
-
-	// Generate filename with timestamp
-	ts := time.Now().Format("20060102-150405")
-	fileName := fmt.Sprintf("%s%s", ts, ext)
-	filePath := filepath.Join(h.saveDir, fileName)
-
-	// Ensure save directory exists
-	if err := os.MkdirAll(h.saveDir, 0o755); err != nil {
-		log.Printf("[handler] failed to create save dir: %v", err)
-		return
-	}
-
-	// Write image file
-	if err := os.WriteFile(filePath, data, 0o644); err != nil {
-		log.Printf("[handler] failed to write image: %v", err)
-		reply := fmt.Sprintf("Failed to save image: %v", err)
-		_ = SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID)
-		return
-	}
-
-	// Write sidecar file
-	sidecarPath := filePath + ".sidecar.md"
-	sidecarContent := fmt.Sprintf("---\nid: %s\n---\n", uuid.New().String())
-	if err := os.WriteFile(sidecarPath, []byte(sidecarContent), 0o644); err != nil {
+	sidecar := fmt.Sprintf("---\nid: %s\n---\n", uuid.New().String())
+	if err := os.WriteFile(path+".sidecar.md", []byte(sidecar), 0o644); err != nil {
 		log.Printf("[handler] failed to write sidecar: %v", err)
 	}
+	return path, nil
+}
 
-	log.Printf("[handler] bot=%s saved image from %s to %s (%d bytes)", botID, msg.FromUserID, filePath, len(data))
-	reply := fmt.Sprintf("Saved: %s", fileName)
-	if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
-		log.Printf("[handler] bot=%s failed to send reply to %s: %v", botID, msg.FromUserID, err)
+func (h *Handler) handleImageSave(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, data []byte) {
+	path, err := h.archiveImage(data)
+	reply := "Saved: " + filepath.Base(path)
+	if err != nil {
+		reply = fmt.Sprintf("Failed to save image: %v", err)
+	}
+	if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, NewClientID()); err != nil {
+		log.Printf("[handler] failed to send image save reply: %v", err)
 	}
 }
 
