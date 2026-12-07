@@ -2,9 +2,15 @@ package messaging
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/config"
@@ -19,6 +25,222 @@ type fakeTermBridge struct {
 	sentKeys  []string
 	snapText  string
 	closedIDs []string
+}
+
+type imageTermBridge struct {
+	fakeTermBridge
+	paths    []string
+	draft    string
+	payloads []string
+	onPaste  func()
+	status   int
+}
+
+func (b *imageTermBridge) SendText(_ context.Context, id, text string, submit bool) (terminal.SendResult, error) {
+	switch text {
+	case "/status":
+		b.status = 1
+		return terminal.SendResult{}, nil
+	case "\x1b[C":
+		b.status++
+		return terminal.SendResult{}, nil
+	}
+	b.sentTexts = append(b.sentTexts, id)
+	if submit {
+		return terminal.SendResult{}, fmt.Errorf("unexpected submit with text")
+	}
+	text = strings.TrimSuffix(strings.TrimPrefix(text, "\x1b[200~"), "\x1b[201~")
+	if filepath.IsAbs(text) {
+		b.paths = append(b.paths, text)
+		b.draft = strings.TrimSpace(fmt.Sprintf("%s [Image #%d]", b.draft, len(b.paths)))
+	} else {
+		prompt, _, marked := strings.Cut(text, "\n[weclaw:")
+		if !marked {
+			return terminal.SendResult{}, fmt.Errorf("missing WeChat turn marker")
+		}
+		b.payloads = append(b.payloads, prompt)
+		b.draft += " " + text
+	}
+	if b.onPaste != nil {
+		b.onPaste()
+	}
+	return terminal.SendResult{OK: true, SessionID: id, JobName: "codex"}, nil
+}
+
+func (b *imageTermBridge) SendKey(ctx context.Context, id, key string) error {
+	if b.status != 0 {
+		switch key {
+		case "enter":
+			b.status = 2
+		case "esc":
+			b.status = 0
+		default:
+			return fmt.Errorf("unexpected status key %q", key)
+		}
+		return nil
+	}
+	return b.fakeTermBridge.SendKey(ctx, id, key)
+}
+
+func (b *imageTermBridge) Snap(context.Context, string) (string, error) {
+	if b.status == 1 {
+		return " /statusline  configure status line\n\n› /status\n\n  status", nil
+	}
+	if b.status >= 2 {
+		rows := []string{"Server: local", "Directory: here", "Session: 00000000-0000-4000-8000-000000000123"}
+		return ">_ Session status\nOverview   Configuration   Session\n" + rows[b.status-2] + "\n←/→ tabs · esc close", nil
+	}
+	draft := b.draft
+	if draft == "" {
+		draft = "Ask Codex to do anything"
+	}
+	return "› [Image #1] old question\n• old answer\n\n› " + draft + "\n\n  ? for shortcuts", nil
+}
+
+func TestCodexTerminalImageTurns(t *testing.T) {
+	for _, order := range []string{"TAB", "ABT", "A", "T", "AF", "switch", "shell", "exit-codex", "unconfirmed"} {
+		t.Run(order, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			srv, sent := newFakeIlinkServer(t)
+			defer srv.Close()
+			imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/F" {
+					http.Error(w, "failed", 500)
+					return
+				}
+				_, _ = w.Write([]byte{0x89, 0x50, 0x4e, 0x47, r.URL.Path[1]})
+			}))
+			defer imgSrv.Close()
+			ctx := context.Background()
+			owner := config.OwnerUserIDs()[0]
+			bot := "term@im.bot"
+			client := ilink.NewClient(&ilink.Credentials{BotToken: "test", ILinkBotID: bot, BaseURL: srv.URL})
+			b := &imageTermBridge{fakeTermBridge: fakeTermBridge{sessions: []terminal.SessionInfo{
+				{Index: 1, SessionID: "one", JobName: "codex"}, {Index: 2, SessionID: "two", JobName: "zsh"},
+			}}}
+			if order == "shell" {
+				b.sessions[0].JobName = "zsh"
+			}
+			if order == "exit-codex" {
+				b.onPaste = func() { b.sessions[0].JobName = "zsh" }
+			}
+			if order == "unconfirmed" {
+				b.onPaste = func() { b.draft = "literal path" }
+			}
+			mgr := terminal.NewManager(b, "")
+			if _, err := mgr.UseSession(ctx, bot, owner, 1); err != nil {
+				t.Fatal(err)
+			}
+			h := newTestHandler()
+			h.SetSaveDir(t.TempDir())
+			backend := &multiImageRecordingAgent{}
+			h.SetDefaultAgent("codex", backend)
+			h.SetTerminalManager(mgr)
+			h.mergeSettings = MergeSettings{IdleDelay: 100 * time.Millisecond, MaxWait: time.Second, MaxMessages: 10, MaxChars: 4000}
+			seq := order
+			switch order {
+			case "switch":
+				seq = "ATC"
+			case "shell", "exit-codex", "unconfirmed":
+				seq = "A"
+			}
+			for i, c := range seq {
+				msg := makeWeChatTextMsg(int64(i+1), owner, "问题")
+				switch c {
+				case 'C':
+					msg = makeWeChatTextMsg(int64(i+1), owner, "/use 2")
+				case 'T':
+				default:
+					msg.ItemList = []ilink.MessageItem{{Type: ilink.ItemTypeImage, ImageItem: &ilink.ImageItem{URL: imgSrv.URL + "/" + string(c)}}}
+				}
+				h.HandleMessage(ctx, client, msg)
+			}
+			h.waitForIdle()
+			if calls := backend.multiCallsSnapshot(); len(calls) != 0 {
+				t.Fatalf("backend received %v", calls)
+			}
+			switch order {
+			case "switch", "shell", "AF", "exit-codex", "unconfirmed":
+				if len(b.sentKeys) != 0 || len(b.payloads) != 0 || len(sent.snapshot()) == 0 {
+					t.Fatalf("keys=%v prompts=%v feedback=%v", b.sentKeys, b.payloads, sent.snapshot())
+				}
+				if order == "switch" {
+					id, _ := mgr.CurrentSessionID(bot, owner)
+					if id != "two" || len(b.sentTexts) != 0 {
+						t.Fatalf("binding=%s sends=%v", id, b.sentTexts)
+					}
+				}
+			default:
+				if !slices.Equal(b.sentKeys, []string{"one:enter"}) || len(b.payloads) != 1 || len(sent.snapshot()) != 0 {
+					t.Fatalf("keys=%v prompts=%v replies=%v", b.sentKeys, b.payloads, sent.snapshot())
+				}
+				if strings.Contains(seq, "T") && b.payloads[0] != "问题" {
+					t.Fatalf("wrong prompt %q", b.payloads[0])
+				}
+				var contents string
+				for _, p := range b.paths {
+					data, err := os.ReadFile(p)
+					if err != nil {
+						t.Fatal(err)
+					}
+					contents += string(data[len(data)-1])
+				}
+				if want := strings.ReplaceAll(seq, "T", ""); contents != want {
+					t.Fatalf("saved image order %q, want %q", contents, want)
+				}
+				files, err := os.ReadDir(h.saveDir)
+				if err != nil || len(files) != 2*len(b.paths) {
+					t.Fatalf("archive images and sidecars: count=%d err=%v", len(files), err)
+				}
+			}
+		})
+	}
+}
+
+func TestSwitchWhileTerminalImageDownloads(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	downloading := make(chan struct{})
+	images := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(downloading)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+			http.Error(w, "download should have been cancelled", 500)
+		}
+	}))
+	defer images.Close()
+	srv, replies := newFakeIlinkServer(t)
+	defer srv.Close()
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "interrupt@im.bot", BotToken: "test", BaseURL: srv.URL})
+	owner := config.OwnerUserIDs()[0]
+	ctx := context.Background()
+	bridge := &imageTermBridge{fakeTermBridge: fakeTermBridge{sessions: []terminal.SessionInfo{
+		{Index: 1, SessionID: "old", JobName: "codex"}, {Index: 2, SessionID: "new", JobName: "codex"},
+	}}}
+	mgr := terminal.NewManager(bridge, "")
+	if _, err := mgr.UseSession(ctx, client.BotID(), owner, 1); err != nil {
+		t.Fatal(err)
+	}
+	h := newTestHandler()
+	h.mergeSettings = MergeSettings{IdleDelay: 10 * time.Millisecond, MaxWait: time.Second, MaxMessages: 10, MaxChars: 4000}
+	h.SetTerminalManager(mgr)
+	img := makeWeChatTextMsg(1, owner, "")
+	img.ItemList = []ilink.MessageItem{{Type: ilink.ItemTypeImage, ImageItem: &ilink.ImageItem{URL: images.URL}}}
+	h.HandleMessage(ctx, client, img)
+	select {
+	case <-downloading:
+	case <-time.After(2 * time.Second):
+		t.Fatal("download did not start")
+	}
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(2, owner, "/use 2"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(3, owner, "新会话问题"))
+	h.waitForIdle()
+	if !slices.Equal(bridge.sentKeys, []string{"new:enter"}) || !slices.Equal(bridge.payloads, []string{"新会话问题"}) || len(bridge.paths) != 0 {
+		t.Fatalf("keys=%v prompts=%v paths=%v", bridge.sentKeys, bridge.payloads, bridge.paths)
+	}
+	if !strings.Contains(strings.Join(replies.snapshot(), "\n"), errTerminalInterrupt.Error()) {
+		t.Fatal("missing interrupted-turn reply")
+	}
 }
 
 func (f *fakeTermBridge) ListSessions(context.Context) ([]terminal.SessionInfo, error) {

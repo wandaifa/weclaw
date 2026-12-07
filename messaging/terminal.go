@@ -2,10 +2,13 @@ package messaging
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/fastclaw-ai/weclaw/config"
 	"github.com/fastclaw-ai/weclaw/ilink"
@@ -31,15 +34,76 @@ func (h *Handler) terminalManager() *terminal.Manager {
 	return h.terminal
 }
 
-func (h *Handler) isTerminalPassthroughNoMerge(botID, userID string) bool {
-	if !config.IsOwner(userID) {
+var errTerminalInterrupt = errors.New("收到终端控制指令，本轮图文转发已中断。")
+
+func interruptsTerminalTurn(text string) bool {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
 		return false
 	}
+	switch fields[0] {
+	case "/use", "/new", "/exit", "/close", "/key":
+		return true
+	}
+	return false
+}
+
+func (h *Handler) handleTerminalImages(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, sources []ilink.WeixinMessage, sessionID, text string) {
 	mgr := h.terminalManager()
-	if mgr == nil {
-		return false
+	clientID := NewClientID()
+	foreground, err := mgr.BoundJob(ctx, client.BotID(), msg.FromUserID, sessionID)
+	if err != nil {
+		h.sendTerminalReply(ctx, client, msg.FromUserID, err.Error(), msg.ContextToken, clientID)
+		return
 	}
-	return mgr.InTerminalMode(botID, userID) || mgr.HasPendingConfirm(botID, userID)
+	if mgr.HasPendingConfirm(client.BotID(), msg.FromUserID) || foreground != "codex" {
+		h.sendTerminalReply(ctx, client, msg.FromUserID, "图片未提交。请先结束待确认操作，并绑定正在运行 Codex 的终端。", msg.ContextToken, clientID)
+		return
+	}
+	var paths []string
+	for i, img := range extractImages(msg) {
+		data, err := downloadInboundImage(ctx, img)
+		var path string
+		if err == nil {
+			path, err = saveInboundImage(defaultInboundImageDir(), msg.FromUserID, data)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			h.sendTerminalReply(ctx, client, msg.FromUserID, fmt.Sprintf("第 %d 张图片下载或保存失败，本轮未提交。", i+1), msg.ContextToken, clientID)
+			return
+		}
+		source := msg
+		if i < len(sources) {
+			source = sources[i]
+		}
+		persistInboundMedia(client.BotID(), source, "image", filepath.Base(path), path, int64(len(data)))
+		if h.saveDir != "" {
+			if _, err := h.archiveImage(data); err != nil {
+				log.Printf("[terminal] failed to archive image %d: %v", i+1, err)
+			}
+		}
+		paths = append(paths, path)
+	}
+	if text == "" {
+		text = "请按顺序描述收到的图片。"
+	} else {
+		text = withQuotedContext(ctx, client, msg.FromUserID, text)
+	}
+	h.submitTerminalTurn(ctx, client, msg, sessionID, text, paths)
+}
+
+func (h *Handler) submitTerminalTurn(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, sessionID, text string, paths []string) {
+	h.contextTokens.Store(msg.FromUserID, msg.ContextToken)
+	received := time.Now()
+	if state, ok := ctx.Value(replyFeedbackKey{}).(*replyFeedback); ok {
+		received = state.receivedAt
+	}
+	err := h.terminalManager().SendCodexTurnAt(ctx, client.BotID(), msg.FromUserID, sessionID, text, paths, received)
+	if err != nil && ctx.Err() == nil {
+		h.sendTerminalReply(ctx, client, msg.FromUserID, err.Error(), msg.ContextToken, NewClientID())
+	}
 }
 
 func (h *Handler) handleOwnerTerminal(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text, clientID string) bool {
@@ -127,6 +191,19 @@ func (h *Handler) handleOwnerTerminal(ctx context.Context, client *ilink.Client,
 
 	// Double-slash escape ("//new" -> "/new") forwards a slash command literally.
 	payload := strings.TrimRight(text, "\r\n")
+	if !strings.HasPrefix(trimmed, "/") {
+		if id, ok := mgr.CurrentSessionID(botID, userID); ok {
+			job, err := mgr.BoundJob(ctx, botID, userID, id)
+			if err != nil {
+				h.sendTerminalReply(ctx, client, userID, err.Error(), msg.ContextToken, clientID)
+				return true
+			}
+			if job == "codex" {
+				h.submitTerminalTurn(ctx, client, msg, id, payload, nil)
+				return true
+			}
+		}
+	}
 	if strings.HasPrefix(trimmed, "//") {
 		payload = trimmed[1:]
 	}
@@ -204,10 +281,14 @@ func (h *Handler) handleSharedTerminalCommand(ctx context.Context, mgr *terminal
 		if job == "" {
 			job = "-"
 		}
-		if strings.TrimSpace(sess.Title) != "" {
-			return fmt.Sprintf("已切换到会话 %d：**%s** · %s — %s\n%s", idx, proj, job, strings.TrimSpace(sess.Title), terminalBoundFooter), true
+		footer := terminalBoundFooter
+		if job == "codex" && sess.CodexThread == "" {
+			footer = "已绑定窗格，尚未核实 Codex 聊天。请等输入框空闲后发消息。\n" + footer
 		}
-		return fmt.Sprintf("已切换到会话 %d：**%s** · %s\n%s", idx, proj, job, terminalBoundFooter), true
+		if strings.TrimSpace(sess.Title) != "" {
+			return fmt.Sprintf("已切换到会话 %d：**%s** · %s — %s\n%s", idx, proj, job, strings.TrimSpace(sess.Title), footer), true
+		}
+		return fmt.Sprintf("已切换到会话 %d：**%s** · %s\n%s", idx, proj, job, footer), true
 	}
 
 	if trimmed == "/close" || strings.HasPrefix(trimmed, "/close ") {

@@ -1,0 +1,152 @@
+package terminal
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/google/uuid"
+)
+
+// BoundJob checks the live foreground job. A saved binding survives a CLI
+// exit and by itself cannot distinguish the Codex composer from a shell.
+func (m *Manager) BoundJob(ctx context.Context, botID, userID, id string) (string, error) {
+	current, ok := m.CurrentSessionID(botID, userID)
+	if !ok || current != id {
+		return "", errors.New("终端绑定已改变，本轮未提交。")
+	}
+	sessions, err := m.bridge.ListSessions(ctx)
+	if err != nil {
+		return "", fmt.Errorf("无法确认终端前台程序，本轮未提交：%w", err)
+	}
+	for _, session := range sessions {
+		if session.SessionID == id {
+			return strings.ToLower(strings.TrimSpace(session.JobName)), nil
+		}
+	}
+	return "", errors.New("目标终端已关闭，本轮未提交。")
+}
+
+// codexDraft returns the last visible composer, excluding earlier user turns
+// and the status bar. Wrapped attachment labels can span several screen rows.
+func codexDraft(screen string) (string, bool) {
+	lines := strings.Split(strings.ReplaceAll(screen, "\x00", " "), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "›" && !strings.HasPrefix(line, "› ") {
+			continue
+		}
+		draft := []string{strings.TrimSpace(strings.TrimPrefix(line, "›"))}
+		for _, next := range lines[i+1:] {
+			if strings.TrimSpace(next) == "" {
+				break
+			}
+			draft = append(draft, strings.TrimSpace(next))
+		}
+		return strings.Join(strings.Fields(strings.Join(draft, " ")), " "), true
+	}
+	return "", false
+}
+
+func (m *Manager) waitCodexDraft(ctx context.Context, id string, matches func(string) bool) error {
+	wait, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for {
+		screen, err := m.bridge.Snap(wait, id)
+		if err == nil {
+			if draft, ok := codexDraft(screen); ok && matches(draft) {
+				return nil
+			}
+		}
+		select {
+		case <-wait.Done():
+			return errors.New("未能在 Codex 输入框确认图文草稿，本轮未提交。请检查原窗口。")
+		case <-time.After(60 * time.Millisecond):
+		}
+	}
+}
+
+// SendCodexTurn stages local images in the pinned TUI. Only the final Enter
+// submits. The calling chat queue serializes input and cancels pending turns.
+func (m *Manager) SendCodexTurn(ctx context.Context, botID, userID, id, text string, paths []string) error {
+	return m.SendCodexTurnAt(ctx, botID, userID, id, text, paths, time.Now())
+}
+
+func (m *Manager) SendCodexTurnAt(ctx context.Context, botID, userID, id, text string, paths []string, received time.Time) error {
+	requestID := uuid.NewString()
+	log.Printf("[terminal] Codex input received_ms=%d request=%.8s", received.UnixMilli(), requestID)
+	m.codexUI.Lock()
+	defer m.codexUI.Unlock()
+	b := m.currentBinding(botID, userID)
+	if b == nil || b.SessionID != id {
+		return errCodexBinding
+	}
+	check := func() error {
+		return m.checkCodexPane(ctx, b)
+	}
+	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+	if strings.IndexFunc(text, func(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' }) >= 0 {
+		return errors.New("文字含终端控制字符，本轮未提交。")
+	}
+	_, err := m.pairCodexThread(ctx, b)
+	if err != nil {
+		return err
+	}
+	screen, err := m.codexScreen(ctx, id)
+	if err != nil {
+		return err
+	}
+	draft, ok := codexDraft(screen)
+	if !ok || !idleCodex(screen) {
+		return errCodexBusy
+	}
+	var labels []string
+	for i, path := range paths {
+		if !filepath.IsAbs(path) || strings.IndexFunc(path, unicode.IsControl) >= 0 {
+			return errors.New("图片路径无效，本轮未提交。")
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		if _, err := m.bridge.SendText(ctx, id, "\x1b[200~"+path+"\x1b[201~", false); err != nil {
+			return err
+		}
+		labels = append(labels, fmt.Sprintf("[Image #%d]", i+1))
+		draft = strings.Join(labels, " ")
+		if err := m.waitCodexDraft(ctx, id, func(s string) bool { return s == draft }); err != nil {
+			return err
+		}
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	// The bridge brackets multiline input. The submit hook receives this
+	// one-time suffix together with the native Codex thread and turn IDs.
+	text += "\n" + requestPrefix + requestID + "]"
+	if _, err := m.bridge.SendText(ctx, id, text, false); err != nil {
+		return err
+	}
+	if err := m.waitCodexDraft(ctx, id, func(s string) bool {
+		return s != "" && s != draft && (len(labels) == 0 || strings.HasPrefix(s, draft+" "))
+	}); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := m.armCodexReply(b, requestID, strings.Join(labels, " ")+" "+text); err != nil {
+		return err
+	}
+	if err := m.bridge.SendKey(ctx, id, "enter"); err != nil {
+		m.discardCodexReply(botID, userID, requestID)
+		return fmt.Errorf("无法确认本轮是否已提交，请先检查原窗口：%w", err)
+	}
+	m.touch(botID, userID)
+	log.Printf("[terminal] Codex input submitted time_ms=%d request=%.8s", time.Now().UnixMilli(), requestID)
+	return nil
+}

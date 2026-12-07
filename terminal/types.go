@@ -10,6 +10,7 @@ import (
 
 // SessionInfo describes one live iTerm2 session returned by iterm_bridge.
 type SessionInfo struct {
+	CodexThread string `json:"-"` // populated by UseSession after checking the actual pane
 	Index       int    `json:"index"`
 	WindowID    string `json:"window_id"`
 	TabID       string `json:"tab_id"`
@@ -46,24 +47,29 @@ type PendingConfirm struct {
 
 // Binding records one owner conversation bound to an iTerm2 session.
 type Binding struct {
-	BotID          string          `json:"bot_id"`
-	UserID         string          `json:"user_id"`
-	SessionID      string          `json:"session_id"`
-	Label          string          `json:"label"`
-	LastActivity   time.Time       `json:"last_activity"`
-	PendingConfirm *PendingConfirm `json:"pending_confirm,omitempty"`
+	BotID          string                `json:"bot_id"`
+	UserID         string                `json:"user_id"`
+	SessionID      string                `json:"session_id"`
+	CodexThread    string                `json:"codex_thread,omitempty"`
+	Label          string                `json:"label"`
+	LastActivity   time.Time             `json:"last_activity"`
+	PendingConfirm *PendingConfirm       `json:"pending_confirm,omitempty"`
+	CodexReplies   map[string]CodexReply `json:"codex_replies,omitempty"`
 }
 
 // ResultNotification is pushed from an iTerm2 shell watcher or agent hook to
 // weclaw's local loopback callback endpoint.
 type ResultNotification struct {
-	SessionID string `json:"session_id"`
-	Source    string `json:"source"` // "shell" | "codex" | "claude"
-	Command   string `json:"command,omitempty"`
-	ExitCode  *int   `json:"exit_code,omitempty"`
-	Text      string `json:"text,omitempty"`
-	Output    string `json:"output,omitempty"`
-	TurnID    string `json:"turn_id,omitempty"`
+	SessionID  string `json:"session_id"`
+	Source     string `json:"source"` // "shell" | "codex" | "claude"
+	Command    string `json:"command,omitempty"`
+	ExitCode   *int   `json:"exit_code,omitempty"`
+	Text       string `json:"text,omitempty"`
+	Output     string `json:"output,omitempty"`
+	TurnID     string `json:"turn_id,omitempty"`
+	ThreadID   string `json:"thread_id,omitempty"`
+	RequestID  string `json:"request_id,omitempty"`
+	PromptHash string `json:"prompt_hash,omitempty"`
 }
 
 // AllowedKey normalizes a supported /key argument and returns whether it is valid.
@@ -121,8 +127,8 @@ func ShortProjectName(path, fallbackName, sessionID string) string {
 
 // FormatSessionSummary formats a concise one-line summary for /ls:
 //
-//	1. **weclaw** · agy — Weclaw and Wx-Clawbot Difference [当前]
-//	4. **~** · zsh
+//  1. **weclaw** · agy — Weclaw and Wx-Clawbot Difference [当前]
+//  4. **~** · zsh
 func FormatSessionSummary(s SessionInfo, current bool) string {
 	marker := ""
 	if current {

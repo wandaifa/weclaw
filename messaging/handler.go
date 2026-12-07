@@ -177,17 +177,20 @@ type chatQueue struct {
 	overloadNotified bool
 	waitNoticeDone   chan struct{}
 	currentContext   context.Context
+	terminalEpoch    uint64
+	cancelTerminal   context.CancelCauseFunc
 }
 
 type chatJob struct {
-	ctx        context.Context
-	client     *ilink.Client
-	msg        ilink.WeixinMessage
-	text       string
-	mergeable  bool
-	sourceMsgs []ilink.WeixinMessage
-	leases     []*ilink.MessageLease
-	run        func()
+	ctx           context.Context
+	client        *ilink.Client
+	msg           ilink.WeixinMessage
+	text          string
+	mergeable     bool
+	terminalEpoch uint64
+	sourceMsgs    []ilink.WeixinMessage
+	leases        []*ilink.MessageLease
+	run           func()
 }
 
 // NewHandler creates a new message handler.
@@ -844,9 +847,9 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		leases = []*ilink.MessageLease{lease}
 	}
 	hasImage := extractImage(msg) != nil
-	noQuoteNoTerminal := extractQuoteRef(msg) == nil && !h.isTerminalPassthroughNoMerge(botID, msg.FromUserID)
-	mergeableText := directText && h.isMergeableText(text) && !isContinuationAcknowledgement(text) && noQuoteNoTerminal
-	mergeableImage := text == "" && hasImage && noQuoteNoTerminal
+	noQuote := extractQuoteRef(msg) == nil
+	mergeableText := directText && h.isMergeableText(text) && !isContinuationAcknowledgement(text) && noQuote
+	mergeableImage := text == "" && hasImage && noQuote
 
 	key := chatKey(client, msg.FromUserID)
 	queued, notifyOverload := h.enqueueChat(key, chatJob{
@@ -892,6 +895,13 @@ func (h *Handler) enqueueChat(key string, job chatJob) (queued, notifyOverload b
 			queue.waitNoticeDone = noticeDone
 		}
 	}
+	if config.IsOwner(job.msg.FromUserID) && interruptsTerminalTurn(job.text) && extractImage(job.msg) == nil {
+		queue.terminalEpoch++
+		if queue.cancelTerminal != nil {
+			queue.cancelTerminal(errTerminalInterrupt)
+		}
+	}
+	job.terminalEpoch = queue.terminalEpoch
 	queue.jobs = append(queue.jobs, job)
 	select {
 	case queue.wake <- struct{}{}:
@@ -976,6 +986,38 @@ func (h *Handler) runChatQueue(queue *chatQueue) {
 }
 
 func (h *Handler) processQueuedMessage(queue *chatQueue, job chatJob) {
+	// Earlier /use and /exit commands have now run in arrival order.
+	parent := job.ctx
+	var sessionID string
+	var routeErr error
+	if mgr := h.terminalManager(); mgr != nil {
+		sessionID, _ = mgr.CurrentSessionID(job.client.BotID(), job.msg.FromUserID)
+		if sessionID != "" && (job.mergeable || extractImage(job.msg) != nil) {
+			bot, user := job.client.BotID(), job.msg.FromUserID
+			var foreground string
+			if !mgr.HasPendingConfirm(bot, user) {
+				foreground, routeErr = mgr.BoundJob(job.ctx, bot, user, sessionID)
+			}
+			if foreground == "codex" {
+				var cancel context.CancelCauseFunc
+				job.ctx, cancel = context.WithCancelCause(parent)
+				queue.mu.Lock()
+				queue.cancelTerminal = cancel
+				if queue.terminalEpoch != job.terminalEpoch {
+					cancel(errTerminalInterrupt)
+				}
+				queue.mu.Unlock()
+				defer func() {
+					queue.mu.Lock()
+					queue.cancelTerminal = nil
+					queue.mu.Unlock()
+					cancel(nil)
+				}()
+			} else {
+				job.mergeable = false
+			}
+		}
+	}
 	if job.mergeable {
 		if config.IsOwner(job.msg.FromUserID) || h.checkAccess(job.msg.FromUserID) {
 			ctx, stopTyping := startTyping(job.ctx, job.client, job.msg.FromUserID, job.msg.ContextToken, typingRefreshInterval)
@@ -984,15 +1026,23 @@ func (h *Handler) processQueuedMessage(queue *chatQueue, job chatJob) {
 		}
 		job = h.mergeQueuedText(queue, job)
 	}
-	if job.ctx != nil && job.ctx.Err() != nil {
+	if parent.Err() != nil {
 		// Shutdown canceled before execution started: keep leases pending in the journal.
 		return
 	}
 	for _, lease := range job.leases {
 		lease.MarkStarted()
 	}
-	h.handleMessageBatch(job.ctx, job.client, job.msg, job.sourceMsgs)
-	if job.ctx != nil && job.ctx.Err() != nil {
+	if routeErr == nil && job.ctx.Err() == nil {
+		h.handleMessageBatch(job.ctx, job.client, job.msg, job.sourceMsgs, sessionID, sessionID != "" && job.mergeable)
+	}
+	if errors.Is(context.Cause(job.ctx), errTerminalInterrupt) {
+		routeErr = errTerminalInterrupt
+	}
+	if routeErr != nil && parent.Err() == nil {
+		h.sendTerminalReply(parent, job.client, job.msg.FromUserID, routeErr.Error(), job.msg.ContextToken, NewClientID())
+	}
+	if parent.Err() != nil {
 		for _, lease := range job.leases {
 			lease.MarkInterrupted()
 		}
@@ -1023,6 +1073,12 @@ func (h *Handler) mergeQueuedText(queue *chatQueue, first chatJob) chatJob {
 	var ctxDone <-chan struct{}
 	if first.ctx != nil {
 		ctxDone = first.ctx.Done()
+	}
+	// A preceding turn can consume the only wakeup while stopping at a
+	// control message. Inspect already queued siblings before waiting.
+	select {
+	case queue.wake <- struct{}{}:
+	default:
 	}
 
 	for {
@@ -1055,7 +1111,12 @@ func (h *Handler) mergeQueuedText(queue *chatQueue, first chatJob) chatJob {
 				}
 				merged = true
 			}
+			atBoundary := len(queue.jobs) > 0 && !queue.jobs[0].mergeable
+			terminalWaiting := queue.cancelTerminal != nil
 			queue.mu.Unlock()
+			if terminalWaiting && atBoundary {
+				return mergedBatchJob(batch)
+			}
 			if len(batch) >= settings.MaxMessages || chars >= settings.MaxChars {
 				return mergedBatchJob(batch)
 			}
@@ -1132,10 +1193,14 @@ func chatKey(client *ilink.Client, userID string) string {
 
 // handleMessage processes one already queued incoming message.
 func (h *Handler) handleMessage(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage) {
-	h.handleMessageBatch(ctx, client, msg, nil)
+	var sessionID string
+	if mgr := h.terminalManager(); mgr != nil {
+		sessionID, _ = mgr.CurrentSessionID(client.BotID(), msg.FromUserID)
+	}
+	h.handleMessageBatch(ctx, client, msg, nil, sessionID, false)
 }
 
-func (h *Handler) handleMessageBatch(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, sourceMsgs []ilink.WeixinMessage) {
+func (h *Handler) handleMessageBatch(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, sourceMsgs []ilink.WeixinMessage, sessionID string, codexText bool) {
 	// Access gate: applies before any per-type handling (text, image, video,
 	// file) so a refused user can't reach an agent via any message kind.
 	if !config.IsOwner(msg.FromUserID) && !h.checkAccess(msg.FromUserID) {
@@ -1159,6 +1224,10 @@ func (h *Handler) handleMessageBatch(ctx context.Context, client *ilink.Client, 
 		}
 	}
 	if images := extractImages(msg); len(images) > 0 {
+		if sessionID != "" {
+			h.handleTerminalImages(ctx, client, msg, sourceMsgs, sessionID, text)
+			return
+		}
 		fallbackText, handled := h.handleImagesMessage(ctx, client, msg, images, text, sourceMsgs)
 		if handled {
 			return
@@ -1199,6 +1268,10 @@ func (h *Handler) handleMessageBatch(ctx context.Context, client *ilink.Client, 
 		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send project progress reply to %s: %v", msg.FromUserID, err)
 		}
+		return
+	}
+	if codexText {
+		h.submitTerminalTurn(ctx, client, msg, sessionID, text, nil)
 		return
 	}
 	if owner && h.handleOwnerTerminal(ctx, client, msg, text, clientID) {

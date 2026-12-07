@@ -33,6 +33,8 @@ type Bridge interface {
 // confirmations, inactivity expiry, and audit logs.
 type Manager struct {
 	mu             sync.Mutex
+	codexUI        sync.Mutex // serialize status panels and Codex composer writes
+	checkingStops  map[string]bool
 	bridge         Bridge
 	statePath      string
 	idleTimeout    time.Duration
@@ -88,27 +90,29 @@ func (m *Manager) load() {
 	}
 }
 
-func (m *Manager) saveLocked() {
+func (m *Manager) saveLocked() error {
 	if m.statePath == "" {
-		return
+		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(m.statePath), 0o700); err != nil {
 		log.Printf("[terminal] create state dir failed: %v", err)
-		return
+		return err
 	}
 	data, err := json.MarshalIndent(m.bindings, "", "  ")
 	if err != nil {
 		log.Printf("[terminal] marshal state failed: %v", err)
-		return
+		return err
 	}
 	tmp := m.statePath + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		log.Printf("[terminal] write temp state failed: %v", err)
-		return
+		return err
 	}
 	if err := os.Rename(tmp, m.statePath); err != nil {
 		log.Printf("[terminal] rename state failed: %v", err)
+		return err
 	}
+	return nil
 }
 
 func (m *Manager) expireStaleLocked(key string) bool {
@@ -249,16 +253,35 @@ func (m *Manager) UseSession(ctx context.Context, botID, userID string, index in
 	if target == nil {
 		return SessionInfo{}, fmt.Errorf("未找到编号为 %d 的会话（先发 /ls 查看）", index)
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.bindings[bindingKey(botID, userID)] = &Binding{
+	b := &Binding{
 		BotID:        botID,
 		UserID:       userID,
 		SessionID:    target.SessionID,
 		Label:        target.Name,
 		LastActivity: m.now(),
 	}
-	m.saveLocked()
+	m.mu.Lock()
+	key := bindingKey(botID, userID)
+	previous := m.bindings[key]
+	m.bindings[key] = b
+	err = m.saveLocked()
+	if err != nil {
+		if previous == nil {
+			delete(m.bindings, key)
+		} else {
+			m.bindings[key] = previous
+		}
+	}
+	m.mu.Unlock()
+	if err != nil {
+		return SessionInfo{}, err
+	}
+	if strings.EqualFold(target.JobName, "codex") {
+		m.codexUI.Lock()
+		// Busy panes still support /snap and /key. Defer pairing until idle.
+		target.CodexThread, _ = m.pairCodexThread(ctx, b)
+		m.codexUI.Unlock()
+	}
 	log.Printf("[terminal] audit event=use_session bot=%s user=%s index=%d session=%s", botID, userID, index, target.SessionID)
 	return *target, nil
 }
