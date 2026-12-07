@@ -9,6 +9,7 @@
 - cmd/：启动、配置与命令组装。
 - messaging/：微信路由、权限、收发。
 - terminal/：iTerm2 终端会话管理、桥接客户端、高危命令拦截与确认状态。
+- launchd/：本机服务的 LaunchAgent 模板。iTerm2 助手使用用户级固定 Python 环境，继续运行相邻 wx-clawbot 的桥接脚本。安装和验收步骤记录在 docs/local-macos-setup.md。
 - config/、store/：配置与持久化。
 - 新目录先写结构约定，不预建空目录。
 

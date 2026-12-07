@@ -6,6 +6,8 @@
 
 ## 已完成
 
+- iTerm2 终端桥接改由用户登录项 `ai.weclaw.iterm-bridge` 托管，使用固定的用户级 Python 环境。助手退出后自动恢复，已验证真实列窗；换机安装与停用步骤见[本机配置指南](docs/local-macos-setup.md)。
+
 - 修复重复投递误删待处理租约与重启后二次回复（1.4.1）：`InboundJournal.RecordBatch` 对已处于 `pending`/`started`/`interrupted` 或持久化 `finished` 集合中的同 `MessageID` 消息不再重复签发 `MessageLease`（仅保留同 ID 从非终态到 `MessageStateFinish` 终态的升级，并清理过期的 `finished` 去重条目）；`Monitor.Run` 跳过 `nil` lease 的重复消息不进入派发；`Handler.HandleMessage` 对非用户或非终态消息改调 `lease.MarkIgnored()`，内存去重分支不再误删活跃租约，补齐单测与模拟端跨重启回归测试。
 
 - iLink 协议加固、重启防丢日志与多图文字合并（1.4.0）：补齐扫码登录 POST `get_bot_qrcode`（`local_token_list` + `--verify-pin`/`WECLAW_VERIFY_PIN`）及轮询状态（`need_verifycode`、`confirmed_but_need_verifycode`、`verify_code_blocked`、`scaned_but_redirect`、`binded_redirect`）；加固 CDN 入站媒体下载（优先 `full_url` 与 `image_item.aeskey`、兼容双格式 AES 密钥、30s 无数据停滞超时）并对齐外发 `from_user_id`；新增 `InboundJournal` 原子保存游标与待处理消息以防重启丢信，接入 `notifystart`/`notifystop` 与轮询错误边界修复；新增 `MultiImageChatAgent` 并支持连续多图与文字在合并窗口内按序单轮发送（部分图片下载失败不阻断其余图片与文字，非 owner 维持严格隔离）。
@@ -53,6 +55,9 @@
 - 1.5.2 已核实管理员手机来件、4 号终端回答和单条真实微信出站。手机端是否显示该答案待管理员确认。
 
 ## 最近验证
+
+- 2026-12-07，iTerm2 助手固定环境通过 18034 隔离预检后接管回环 18033。向托管助手发送 TERM 后，launchd 自行拉起新 PID，健康检查 200、无凭证列窗 401、带鉴权列出 3 个真实窗格。卸载后重新加载安装副本，独立核实新进程 running 并监听 18033。未重启整机。
+- 2026-12-07，首次盘点主服务和管理页的两个 LaunchAgent、CLI 软链接和个人 Codex 双 Hook，三个本机入口均返回 HTTP 200。盘点时 iTerm2 助手由临时 Python 环境手动启动，现已迁移至独立登录项。旧 Session Watch 在本机的启用情况待验。
 
 - 2026-12-07 13:53，管理员绑定 4 号后发「四号回传成功」。请求 a3f634c4 收件于 13:53:29.902；4 号原生轮次 13:53:37.530 完成；13:53:38.157 发往微信，耗时 8.255 秒。核对该轮仅 1 条终端答案出站，授权记录已消费。
 - 2026-12-07，1.5.2 通过 go test -race ./... -count=1，按 make deploy 部署。独立核实 CLI 版本 1.5.2、launchd running、本机 /health 返回 HTTP 200。

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>ai.weclaw.iterm-bridge</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>set -e
+if ! /usr/bin/pgrep -U "$(/usr/bin/id -u)" -x iTerm2 &gt;/dev/null; then
+    /usr/bin/open -g -b com.googlecode.iterm2
+fi
+exec "$HOME/.weclaw/iterm-venv/bin/python" -B -u "$HOME/AiCodeProjects/wx-clawbot/scripts/iterm_bridge.py"</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>15</integer>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>ITERM_BRIDGE_HOST</key>
+		<string>127.0.0.1</string>
+		<key>ITERM_BRIDGE_PORT</key>
+		<string>18033</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>__HOME__/Library/Logs/weclaw/iterm-bridge.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/Library/Logs/weclaw/iterm-bridge.err.log</string>
+</dict>
+</plist>
