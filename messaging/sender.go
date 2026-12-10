@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -256,6 +257,8 @@ func SendTextReply(ctx context.Context, client *ilink.Client, toUserID, text, co
 	if clientID == "" {
 		clientID = NewClientID()
 	}
+	// NUL bytes make WeChat drop the whole message as empty (seen with terminal /snap).
+	text = strings.ReplaceAll(text, "\x00", "")
 	var m ReplyMeta
 	if len(meta) > 0 {
 		m = meta[0]

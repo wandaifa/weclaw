@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -183,6 +184,20 @@ func TestOrdinaryReplyPausesAndNeverResumesAfterDelivery(t *testing.T) {
 	for len(f.typing) > 0 {
 		if req := <-f.typing; req.Status == ilink.TypingStatusTyping {
 			t.Fatal("typing resumed after delivery")
+		}
+	}
+}
+
+func TestSendTextReplyStripsNULBytes(t *testing.T) {
+	f := newFeedbackServer(t, false)
+	raw := "\x00\x00• 边界说明\n\x00第二行"
+	for _, meta := range []ReplyMeta{{}, {Agent: "terminal", RawMarkdown: true}} {
+		if err := SendTextReply(context.Background(), f.client, "user", raw, "ctx", "", meta); err != nil {
+			t.Fatal(err)
+		}
+		got := feedbackEvent(t, f.texts).text
+		if strings.Contains(got, "\x00") || !strings.Contains(got, "边界说明") || !strings.Contains(got, "第二行") {
+			t.Fatalf("meta %+v sent %q", meta, got)
 		}
 	}
 }
