@@ -103,6 +103,7 @@ func TestCodexPaneWithDraftOrBusyDoesNotReceiveKeys(t *testing.T) {
 		"\n› Ask Codex to do anything\n\n  status line\n ⚠ 2 warnings · f2 to view", // identical text typed by hand
 		"Working (esc to interrupt)\n\n› Ask Codex to do anything\n\n ← for agents · ? for shortcuts",
 		">_ Session status\n Overview Configuration Session\n Session: old\n esc close",
+		"Approaching rate limits\n› 1. Switch model\n  2. Keep current model\n  enter select · esc back",
 	} {
 		bridge := &fakeBridge{snapText: screen, sessions: []SessionInfo{{Index: 1, SessionID: "pane", JobName: "codex"}}}
 		m := NewManager(bridge, "")
@@ -119,22 +120,65 @@ func TestCodexPaneWithDraftOrBusyDoesNotReceiveKeys(t *testing.T) {
 	}
 }
 
+type redrawingComposer struct {
+	fakeBridge
+	frames []string
+}
+
+func (b *redrawingComposer) Snap(context.Context, string) (string, error) {
+	if len(b.frames) == 0 {
+		return b.snapText, nil
+	}
+	frame := b.frames[0]
+	b.frames = b.frames[1:]
+	return frame, nil
+}
+func TestComposerRedrawAndFeedback(t *testing.T) {
+	const ready = "› Ask Codex to do anything\n\n GPT-6 · project\n ← for agents · ? for shortcuts"
+	panel := ">_ Session status\n Overview Configuration Session\n Session: old\n esc close"
+	b := &redrawingComposer{fakeBridge: fakeBridge{snapText: ready}, frames: []string{panel, " "}}
+	m := NewManager(b, "")
+	if err := m.requireIdleComposer(context.Background(), "pane"); err != nil || len(b.frames) != 0 || len(b.sentKeys)+len(b.sentTexts) != 0 {
+		t.Fatalf("redraw: %v", err)
+	}
+	for _, tc := range []struct {
+		frame string
+		want  error
+	}{
+		{ready, nil}, {panel, codexPanelOpen}, {"Working (esc to interrupt)\n\n" + ready, codexWorking},
+		{"› 本机草稿\n\n ⚠ 2 warnings · f2 to view", codexHasDraft},
+		{"› Ask Codex to do anything\n\n ⚠ 2 warnings · f2 to view", codexUnrecognized},
+		{"› 1. Switch model\n  2. Keep current model\n enter select · esc back", codexSelection},
+	} {
+		if got := composerState(tc.frame); got != tc.want {
+			t.Errorf("frame %q: %v, want %v", tc.frame, got, tc.want)
+		}
+	}
+}
+
 type switchedThreadBridge struct {
 	fakeBridge
-	panel bool
+	panel       bool
+	statusDraft bool
 }
 
 func (b *switchedThreadBridge) Snap(context.Context, string) (string, error) {
 	if b.panel {
 		return ">_ Session status\n Overview Configuration Session\n Session: 00000000-0000-4000-8000-000000000002\n ←/→ tabs · esc close", nil
 	}
-	if len(b.sentTexts) != 0 && len(b.sentKeys) == 0 {
+	if b.statusDraft {
 		return " /statusline  configure\n\n› /status\n\n status", nil
 	}
 	return "\n› Ask Codex to do anything\n\n status line\n ← for agents · ? for shortcuts", nil
 }
 
+func (b *switchedThreadBridge) SendText(ctx context.Context, id, text string, submit bool) (SendResult, error) {
+	b.statusDraft = text == "/status"
+	return b.fakeBridge.SendText(ctx, id, text, submit)
+}
+
 func (b *switchedThreadBridge) SendKey(ctx context.Context, id, key string) error {
+	b.statusDraft = false
 	b.panel = key == "enter"
 	return b.fakeBridge.SendKey(ctx, id, key)
 }

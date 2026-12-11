@@ -10,23 +10,86 @@ import (
 	"github.com/google/uuid"
 )
 
-var errCodexBusy = errors.New("Codex 正忙、留有草稿或未显示空输入框，请在终端空闲后再试。")
+var errCodexBusy = errors.New("Codex 输入框暂不可用")
 var errCodexBinding = errors.New("终端绑定已改变，请重新选择会话。")
 
-func idleCodex(screen string) bool {
-	draft, ok := codexDraft(screen)
-	// The idle animation in a fresh TUI draws Braille particles around the placeholder.
-	trimArt := func(r rune) bool { return unicode.IsSpace(r) || (r >= 0x2800 && r <= 0x28ff) }
-	i := strings.LastIndex(screen, "\n›")
-	trimmed := strings.TrimSpace(screen)
-	footer := trimmed[strings.LastIndex(trimmed, "\n")+1:]
-	if !ok || i < 0 || !strings.Contains(footer, "? for shortcuts") {
-		return false
+type composerError string
+
+func (e composerError) Error() string        { return string(e) }
+func (e composerError) Is(target error) bool { return target == errCodexBusy }
+
+const (
+	codexWorking      composerError = "Codex 正在回答，本条未提交。发 /snap 可查看进度。"
+	codexHasDraft     composerError = "终端输入框里已有草稿，本条未提交，原草稿已保留。"
+	codexPanelOpen    composerError = "Codex 状态面板正在显示，本条未提交。发 /snap 可查看。"
+	codexSelection    composerError = "Codex 正在等待选择，本条未提交。发 /snap 查看终端提示。"
+	codexUnrecognized composerError = "暂时无法确认 Codex 输入框为空，本条未提交。发 /snap 可查看。"
+)
+
+func composerState(screen string) error {
+	if statusPanel(screen) != "" {
+		return codexPanelOpen
 	}
-	line := strings.SplitN(screen[i+len("\n›"):], "\n", 2)[0]
-	return strings.TrimFunc(line, trimArt) == "Ask Codex to do anything" &&
-		strings.HasPrefix(draft, "Ask Codex to do anything") &&
-		!strings.Contains(strings.ToLower(screen[max(0, i-280):]), "esc to interrupt")
+	// Inspect the last composer only. Earlier user turns also start with this glyph.
+	lines := strings.Split(strings.TrimRightFunc(screen, unicode.IsSpace), "\n")
+	footer := strings.TrimSpace(lines[len(lines)-1])
+	if strings.Contains(footer, "enter select") && strings.Contains(footer, "esc back") {
+		return codexSelection
+	}
+	i := len(lines) - 1
+	for ; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "›" || strings.HasPrefix(line, "› ") {
+			break
+		}
+	}
+	if i < 0 {
+		return codexUnrecognized
+	}
+	for j := max(0, i-4); j < len(lines); j++ {
+		if strings.Contains(strings.ToLower(lines[j]), "esc to interrupt") {
+			return codexWorking
+		}
+	}
+	trimArt := func(r rune) bool { return unicode.IsSpace(r) || (r >= 0x2800 && r <= 0x28ff) }
+	line := strings.TrimFunc(strings.TrimPrefix(strings.TrimSpace(lines[i]), "›"), trimArt)
+	const placeholder = "Ask Codex to do anything"
+	// With a draft the real TUI hides the shortcut hint. A literal placeholder
+	// typed by hand is ambiguous and must never qualify as an empty composer.
+	if line != "" && line != placeholder && i+1 < len(lines) {
+		return codexHasDraft
+	}
+	if !strings.Contains(footer, "? for shortcuts") {
+		return codexUnrecognized
+	}
+	if line != placeholder || !strings.HasPrefix(lines[i], "› ") {
+		return codexUnrecognized
+	}
+	if i+1 >= len(lines) || strings.TrimSpace(lines[i+1]) != "" {
+		return codexUnrecognized
+	}
+	return nil
+}
+
+// A status overlay can disappear one frame before the composer has been redrawn.
+// Retry by reading only, without touching a draft or dismissing a user's panel.
+func (m *Manager) requireIdleComposer(ctx context.Context, id string) error {
+	until := time.Now().Add(800 * time.Millisecond)
+	for {
+		screen, err := m.codexScreen(ctx, id)
+		if err != nil {
+			return err
+		}
+		err = composerState(screen)
+		if err != codexUnrecognized && err != codexPanelOpen || time.Now().After(until) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(80 * time.Millisecond):
+		}
+	}
 }
 
 func statusPanel(screen string) string {
@@ -104,17 +167,13 @@ func (m *Manager) readCodexThread(ctx context.Context, b *Binding) (string, erro
 	if err := m.checkCodexPane(ctx, b); err != nil {
 		return "", err
 	}
-	screen, err := m.codexScreen(ctx, id)
-	if err != nil {
+	if err := m.requireIdleComposer(ctx, id); err != nil {
 		return "", err
-	}
-	if !idleCodex(screen) {
-		return "", errCodexBusy
 	}
 	if _, err := m.bridge.SendText(ctx, id, "/status", false); err != nil {
 		return "", err
 	}
-	_, err = m.awaitCodexScreen(ctx, id, func(s string) bool {
+	_, err := m.awaitCodexScreen(ctx, id, func(s string) bool {
 		draft, ok := codexDraft(s)
 		return ok && draft == "/status" && strings.Contains(s, "/statusline ")
 	})
@@ -127,7 +186,7 @@ func (m *Manager) readCodexThread(ctx context.Context, b *Binding) (string, erro
 	if err := m.bridge.SendKey(ctx, id, "enter"); err != nil {
 		return "", err
 	}
-	screen, err = m.awaitCodexScreen(ctx, id, func(s string) bool { return statusPanel(s) != "" })
+	screen, err := m.awaitCodexScreen(ctx, id, func(s string) bool { return statusPanel(s) != "" })
 	if err != nil {
 		return "", err
 	}

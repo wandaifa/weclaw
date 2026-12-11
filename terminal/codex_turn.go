@@ -95,16 +95,14 @@ func (m *Manager) SendCodexTurnAt(ctx context.Context, botID, userID, id, text s
 	}
 	_, err := m.pairCodexThread(ctx, b)
 	if err != nil {
+		log.Printf("[terminal] Codex input blocked step=pair time_ms=%d request=%.8s reason=%v", m.now().UnixMilli(), requestID, err)
 		return err
 	}
-	screen, err := m.codexScreen(ctx, id)
-	if err != nil {
+	if err := m.requireIdleComposer(ctx, id); err != nil {
+		log.Printf("[terminal] Codex input blocked step=composer time_ms=%d request=%.8s reason=%v", m.now().UnixMilli(), requestID, err)
 		return err
 	}
-	draft, ok := codexDraft(screen)
-	if !ok || !idleCodex(screen) {
-		return errCodexBusy
-	}
+	draft := "Ask Codex to do anything"
 	var labels []string
 	for i, path := range paths {
 		if !filepath.IsAbs(path) || strings.IndexFunc(path, unicode.IsControl) >= 0 {
