@@ -100,10 +100,7 @@ func (m *Manager) QueueCodexStop(ctx context.Context, req ResultNotification, se
 			delete(m.checkingStops, req.RequestID)
 			m.mu.Unlock()
 		}()
-		bot, user, ok, err := m.verifyCodexStop(ctx, req)
-		if ok && err == nil {
-			err = send(ctx, bot, user)
-		}
+		err := m.deliverCodexStop(ctx, req, send)
 		if err != nil {
 			log.Printf("[terminal] Codex completion request=%.8s failed: %v", req.RequestID, err)
 		}
@@ -111,31 +108,41 @@ func (m *Manager) QueueCodexStop(ctx context.Context, req ResultNotification, se
 	return true
 }
 
-func (m *Manager) verifyCodexStop(ctx context.Context, req ResultNotification) (string, string, bool, error) {
+func (m *Manager) deliverCodexStop(ctx context.Context, req ResultNotification, send func(context.Context, string, string) error) error {
+	var lastReason string
 	for {
 		b := m.claimedCodexBinding(req)
 		if b == nil {
-			return "", "", false, nil
+			return nil
 		}
 		m.codexUI.Lock()
 		if m.claimedCodexBinding(req) != b {
 			m.codexUI.Unlock()
-			return "", "", false, nil
+			return nil
 		}
 		_, err := m.pairCodexThread(ctx, b)
 		if err == nil {
 			bot, user, ok, err := m.HandleCodexHook(req)
+			// A switch or exit takes the same lock. Once acknowledged it is
+			// too late for a previous pane to begin a new outbound request.
+			if ok && err == nil {
+				err = send(ctx, bot, user)
+			}
 			m.codexUI.Unlock()
-			return bot, user, ok, err
+			return err
 		}
 		m.codexUI.Unlock()
 		if !errors.Is(err, errCodexBusy) {
 			m.discardCodexReply(b.BotID, b.UserID, req.RequestID)
-			return "", "", false, err
+			return err
+		}
+		if err.Error() != lastReason {
+			lastReason = err.Error()
+			log.Printf("[terminal] Codex completion waiting time_ms=%d request=%.8s reason=%s", m.now().UnixMilli(), req.RequestID, lastReason)
 		}
 		select {
 		case <-ctx.Done():
-			return "", "", false, ctx.Err()
+			return ctx.Err()
 		case <-time.After(time.Second):
 		}
 	}

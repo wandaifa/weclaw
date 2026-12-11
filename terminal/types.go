@@ -10,17 +10,21 @@ import (
 
 // SessionInfo describes one live iTerm2 session returned by iterm_bridge.
 type SessionInfo struct {
-	CodexThread string `json:"-"` // populated by UseSession after checking the actual pane
-	Index       int    `json:"index"`
-	WindowID    string `json:"window_id"`
-	TabID       string `json:"tab_id"`
-	SessionID   string `json:"session_id"`
-	Name        string `json:"name"`
-	Title       string `json:"title,omitempty"`
-	Path        string `json:"path"`
-	JobName     string `json:"job_name"`
-	CommandLine string `json:"command_line"`
-	IsAlive     bool   `json:"is_alive"`
+	CodexThread   string `json:"-"` // populated by UseSession after checking the actual pane
+	AlreadyBound  bool   `json:"-"`
+	AwaitingReply bool   `json:"-"` // a native submit hook has claimed the turn
+	CheckingReply bool   `json:"-"`
+	LeftSubmitted bool   `json:"-"`
+	Index         int    `json:"index"`
+	WindowID      string `json:"window_id"`
+	TabID         string `json:"tab_id"`
+	SessionID     string `json:"session_id"`
+	Name          string `json:"name"`
+	Title         string `json:"title,omitempty"`
+	Path          string `json:"path"`
+	JobName       string `json:"job_name"`
+	CommandLine   string `json:"command_line"`
+	IsAlive       bool   `json:"is_alive"`
 }
 
 // SendResult describes the response from BridgeClient.SendText.

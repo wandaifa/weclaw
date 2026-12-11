@@ -40,7 +40,8 @@ type Manager struct {
 	idleTimeout    time.Duration
 	confirmTimeout time.Duration
 	now            func() time.Time
-	bindings       map[string]*Binding // key: botID + "\x00" + userID
+	bindings       map[string]*Binding       // key: botID + "\x00" + userID
+	listed         map[string]map[int]string // indices last shown by /ls
 }
 
 // DefaultStatePath returns ~/.weclaw/terminal_state.json.
@@ -61,6 +62,7 @@ func NewManager(bridge Bridge, statePath string) *Manager {
 		confirmTimeout: DefaultConfirmTimeout,
 		now:            time.Now,
 		bindings:       make(map[string]*Binding),
+		listed:         make(map[string]map[int]string),
 	}
 	m.load()
 	return m
@@ -207,6 +209,8 @@ func (m *Manager) NewWindow(ctx context.Context, botID, userID, cwd string) (Ses
 	if err != nil {
 		return SessionInfo{}, err
 	}
+	m.codexUI.Lock()
+	defer m.codexUI.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.bindings[bindingKey(botID, userID)] = &Binding{
@@ -230,12 +234,24 @@ func (m *Manager) ListSessions(ctx context.Context, botID, userID string) ([]Ses
 	if err != nil {
 		return nil, "", err
 	}
+	indices := make(map[int]string, len(sessions))
+	for _, s := range sessions {
+		indices[s.Index] = s.SessionID
+	}
+	m.mu.Lock()
+	m.listed[bindingKey(botID, userID)] = indices
+	m.mu.Unlock()
 	currentID, _ := m.CurrentSessionID(botID, userID)
 	return sessions, currentID, nil
 }
 
 // UseSession binds the owner conversation to the 1-based session index from /ls.
 func (m *Manager) UseSession(ctx context.Context, botID, userID string, index int) (SessionInfo, error) {
+	return m.UseSelectedSession(ctx, botID, userID, index, "")
+}
+
+// ResolveSelection checks both the current index and the last list shown to this owner.
+func (m *Manager) ResolveSelection(ctx context.Context, botID, userID string, index int) (SessionInfo, error) {
 	if !config.IsOwner(userID) {
 		return SessionInfo{}, fmt.Errorf("forbidden")
 	}
@@ -243,15 +259,44 @@ func (m *Manager) UseSession(ctx context.Context, botID, userID string, index in
 	if err != nil {
 		return SessionInfo{}, err
 	}
-	var target *SessionInfo
-	for i := range sessions {
-		if sessions[i].Index == index {
-			target = &sessions[i]
-			break
+	for _, target := range sessions {
+		if target.Index == index && target.SessionID != "" {
+			m.mu.Lock()
+			shown := m.listed[bindingKey(botID, userID)]
+			stale := shown != nil && shown[index] != target.SessionID
+			m.mu.Unlock()
+			if stale {
+				return SessionInfo{}, fmt.Errorf("终端列表已变化，请先发 /ls 刷新编号")
+			}
+			return target, nil
 		}
 	}
-	if target == nil {
-		return SessionInfo{}, fmt.Errorf("未找到编号为 %d 的会话（先发 /ls 查看）", index)
+	return SessionInfo{}, fmt.Errorf("未找到编号为 %d 的会话（先发 /ls 查看）", index)
+}
+
+func codexReplyState(b *Binding, now time.Time) (pending, submitted bool) {
+	if b != nil {
+		for _, r := range b.CodexReplies {
+			if now.Before(r.ExpiresAt) {
+				pending = true
+				if r.TurnID != "" {
+					return true, true
+				}
+			}
+		}
+	}
+	return pending, false
+}
+
+func (m *Manager) UseSelectedSession(ctx context.Context, botID, userID string, index int, expectedID string) (SessionInfo, error) {
+	m.codexUI.Lock()
+	defer m.codexUI.Unlock()
+	target, err := m.ResolveSelection(ctx, botID, userID, index)
+	if err != nil {
+		return SessionInfo{}, err
+	}
+	if expectedID != "" && expectedID != target.SessionID {
+		return SessionInfo{}, fmt.Errorf("终端编号已变化，请先发 /ls 刷新编号")
 	}
 	b := &Binding{
 		BotID:        botID,
@@ -262,7 +307,26 @@ func (m *Manager) UseSession(ctx context.Context, botID, userID string, index in
 	}
 	m.mu.Lock()
 	key := bindingKey(botID, userID)
+	m.expireStaleLocked(key)
 	previous := m.bindings[key]
+	pending, submitted := codexReplyState(previous, m.now())
+	var lastActivity time.Time
+	if previous != nil && previous.SessionID == target.SessionID {
+		lastActivity = previous.LastActivity
+		previous.LastActivity = m.now()
+		target.AlreadyBound = true
+		target.CodexThread = previous.CodexThread
+		target.AwaitingReply = submitted
+		for request := range previous.CodexReplies {
+			if m.checkingStops[request] {
+				target.CheckingReply = true
+				break
+			}
+		}
+		b = previous
+	} else {
+		target.LeftSubmitted = submitted
+	}
 	m.bindings[key] = b
 	err = m.saveLocked()
 	if err != nil {
@@ -270,20 +334,35 @@ func (m *Manager) UseSession(ctx context.Context, botID, userID string, index in
 			delete(m.bindings, key)
 		} else {
 			m.bindings[key] = previous
+			if target.AlreadyBound {
+				previous.LastActivity = lastActivity
+			}
 		}
 	}
 	m.mu.Unlock()
 	if err != nil {
 		return SessionInfo{}, err
 	}
-	if strings.EqualFold(target.JobName, "codex") {
-		m.codexUI.Lock()
-		// Busy panes still support /snap and /key. Defer pairing until idle.
-		target.CodexThread, _ = m.pairCodexThread(ctx, b)
-		m.codexUI.Unlock()
+	probe := !target.AlreadyBound || !pending
+	if strings.EqualFold(target.JobName, "codex") && target.AlreadyBound && submitted && !target.CheckingReply {
+		// A local user may have opened another chat in the same pane. Only a
+		// visibly idle composer can be paired again while a return is pending.
+		screen, e := m.codexScreen(ctx, b.SessionID)
+		probe = e == nil && composerState(screen) == nil
+	}
+	if strings.EqualFold(target.JobName, "codex") && probe {
+		if thread, e := m.readCodexThread(ctx, b); e == nil {
+			if err := m.recordCodexThread(b, thread, true); err != nil {
+				return SessionInfo{}, err
+			}
+			if target.AlreadyBound && target.CodexThread != "" && target.CodexThread != thread {
+				target.LeftSubmitted, target.AwaitingReply = target.AwaitingReply, false
+			}
+			target.CodexThread = thread
+		}
 	}
 	log.Printf("[terminal] audit event=use_session bot=%s user=%s index=%d session=%s", botID, userID, index, target.SessionID)
-	return *target, nil
+	return target, nil
 }
 
 // CloseSession closes the 1-based session index and unbinds if it was active.
@@ -305,6 +384,8 @@ func (m *Manager) CloseSession(ctx context.Context, botID, userID string, index 
 	if target == nil {
 		return SessionInfo{}, fmt.Errorf("未找到编号为 %d 的会话（先发 /ls 查看）", index)
 	}
+	m.codexUI.Lock()
+	defer m.codexUI.Unlock()
 	if err := m.bridge.CloseSession(ctx, target.SessionID); err != nil {
 		return SessionInfo{}, err
 	}
@@ -322,20 +403,28 @@ func (m *Manager) CloseSession(ctx context.Context, botID, userID string, index 
 
 // Exit exits terminal mode for this owner without closing the iTerm2 window.
 func (m *Manager) Exit(botID, userID string) bool {
+	exited, _ := m.ExitWithStatus(botID, userID)
+	return exited
+}
+
+func (m *Manager) ExitWithStatus(botID, userID string) (bool, bool) {
 	if !config.IsOwner(userID) {
-		return false
+		return false, false
 	}
+	m.codexUI.Lock()
+	defer m.codexUI.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := bindingKey(botID, userID)
 	b := m.bindings[key]
 	if b == nil {
-		return false
+		return false, false
 	}
 	log.Printf("[terminal] audit event=exit_mode bot=%s user=%s session=%s", botID, userID, b.SessionID)
 	delete(m.bindings, key)
 	m.saveLocked()
-	return true
+	_, submitted := codexReplyState(b, m.now())
+	return true, submitted
 }
 
 // SendCommandResult describes the outcome of sending text in terminal mode.

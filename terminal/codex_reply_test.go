@@ -13,7 +13,7 @@ import (
 )
 
 func TestWeChatCodexReplyScope(t *testing.T) {
-	for _, scenario := range []string{"delivered", "mixed draft", "local steer", "rebound", "expired"} {
+	for _, scenario := range []string{"delivered", "mixed draft", "local steer", "same pane", "switch back", "exit and return", "expired"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			owner := config.OwnerUserIDs()[0]
@@ -77,7 +77,15 @@ func TestWeChatCodexReplyScope(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-			case "rebound":
+			case "switch back", "exit and return", "same pane":
+				if scenario == "switch back" {
+					bridge.sessions = append(bridge.sessions, SessionInfo{Index: 2, SessionID: "other"})
+					if _, err := mgr.UseSession(ctx, "bot", owner, 2); err != nil {
+						t.Fatal(err)
+					}
+				} else if scenario == "exit and return" {
+					mgr.Exit("bot", owner)
+				}
 				if _, err := mgr.UseSession(ctx, "bot", owner, 1); err != nil {
 					t.Fatal(err)
 				}
@@ -86,7 +94,7 @@ func TestWeChatCodexReplyScope(t *testing.T) {
 			}
 			for i := 0; i < 2; i++ {
 				bot, user, sent, err := mgr.HandleCodexHook(*result)
-				want := scenario == "delivered" && i == 0
+				want := (scenario == "delivered" || scenario == "same pane") && i == 0
 				if err != nil || sent != want || (sent && (bot != "bot" || user != owner)) {
 					t.Fatalf("attempt %d send=%v err=%v", i, sent, err)
 				}
@@ -198,8 +206,80 @@ func TestCodexStopChecksLiveThreadBeforeDelivery(t *testing.T) {
 		t.Fatal(sent, err)
 	}
 	req.Source, req.Text = "codex", "old answer"
-	_, _, send, err := m.verifyCodexStop(context.Background(), req)
+	send := false
+	err := m.deliverCodexStop(context.Background(), req, func(context.Context, string, string) error { send = true; return nil })
 	if send || err == nil || !strings.Contains(err.Error(), "切换 Codex 聊天") || m.claimedCodexBinding(req) != nil || b.panel {
 		t.Fatalf("send=%v err=%v panel=%v", send, err, b.panel)
+	}
+	current, err := m.UseSession(context.Background(), "bot", owner, 1)
+	if err != nil || current.CodexThread != "00000000-0000-4000-8000-000000000002" || m.claimedCodexBinding(req) != nil {
+		t.Fatalf("new chat pairing: %v %v", current, err)
+	}
+}
+
+func TestUseRejectsReassignedIndex(t *testing.T) {
+	ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+	b := &fakeBridge{sessions: []SessionInfo{{Index: 3, SessionID: "original", JobName: "zsh"}}}
+	m := NewManager(b, "")
+	if _, _, err := m.ListSessions(ctx, "bot", owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.UseSession(ctx, "bot", owner, 3); err != nil {
+		t.Fatal(err)
+	}
+	b.sessions[0].SessionID = "replacement"
+	if _, err := m.UseSession(ctx, "bot", owner, 3); err == nil {
+		t.Fatal("stale list was accepted")
+	}
+	if _, _, err := m.ListSessions(ctx, "bot", owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.UseSelectedSession(ctx, "bot", owner, 3, "original"); err == nil {
+		t.Fatal("queued request was redirected")
+	}
+	if id, _ := m.CurrentSessionID("bot", owner); id != "original" {
+		t.Fatal(id)
+	}
+}
+
+func TestExitWhileCodexAnswerIsSent(t *testing.T) {
+	ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+	b := &switchedThreadBridge{fakeBridge: fakeBridge{sessions: []SessionInfo{{Index: 1, SessionID: "pane", JobName: "codex"}}}}
+	m := NewManager(b, "")
+	s, err := m.UseSession(ctx, "bot", owner, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := m.currentBinding("bot", owner)
+	if err := m.armCodexReply(binding, "sample", "prompt"); err != nil {
+		t.Fatal(err)
+	}
+	req := ResultNotification{Source: "codex-submit", SessionID: "pane", ThreadID: s.CodexThread, TurnID: "turn", RequestID: "sample", PromptHash: promptDigest("prompt")}
+	if _, _, _, err := m.HandleCodexHook(req); err != nil {
+		t.Fatal(err)
+	}
+	req.Source, req.Text = "codex", "answer"
+	started, finish, delivered := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		delivered <- m.deliverCodexStop(ctx, req, func(context.Context, string, string) error { close(started); <-finish; return nil })
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		close(finish)
+		t.Fatal("delivery did not start")
+	}
+	blocked := !m.codexUI.TryLock()
+	if !blocked {
+		m.codexUI.Unlock()
+	}
+	exit := make(chan bool, 1)
+	go func() { exit <- m.Exit("bot", owner) }()
+	close(finish)
+	if err := <-delivered; err != nil {
+		t.Fatal(err)
+	}
+	if !blocked || !<-exit || m.QueueCodexStop(ctx, req, nil) {
+		t.Fatal("exit did not serialize with the outbound send")
 	}
 }

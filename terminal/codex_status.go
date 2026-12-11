@@ -226,24 +226,29 @@ func (m *Manager) pairCodexThread(ctx context.Context, b *Binding) (string, erro
 	if err != nil {
 		return "", err
 	}
+	return thread, m.recordCodexThread(b, thread, false)
+}
+
+func (m *Manager) recordCodexThread(b *Binding, thread string, explicitSelection bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.bindings[bindingKey(b.BotID, b.UserID)] != b {
-		return "", errCodexBinding
+		return errCodexBinding
 	}
-	if b.CodexThread == "" {
-		b.CodexReplies = nil // Older states have no independently verified pane/thread pair.
+	if b.CodexThread == thread {
+		return nil
+	}
+	oldThread, oldReplies := b.CodexThread, b.CodexReplies
+	b.CodexReplies = nil
+	if explicitSelection || b.CodexThread == "" {
 		b.CodexThread = thread
-		err = m.saveLocked()
-		if err != nil {
-			b.CodexThread = ""
-		}
-	} else if b.CodexThread != thread {
-		b.CodexReplies = nil
-		if err := m.saveLocked(); err != nil {
-			return "", err
-		}
-		return "", errors.New("窗格已切换 Codex 聊天，请用 /use 重新绑定。")
 	}
-	return thread, err
+	if err := m.saveLocked(); err != nil {
+		b.CodexThread, b.CodexReplies = oldThread, oldReplies
+		return err
+	}
+	if b.CodexThread != thread {
+		return errors.New("窗格已切换 Codex 聊天，请用 /use 编号 重新绑定。")
+	}
+	return nil
 }
