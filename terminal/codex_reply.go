@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"strings"
 	"time"
@@ -18,12 +19,14 @@ import (
 const requestPrefix = "[weclaw:"
 
 type CodexReply struct {
-	preview    string    // Owner's WeChat excerpt, kept in memory only for busy feedback.
-	screenHash string    // Matches the submitted prompt after TUI line wrapping.
-	ExpiresAt  time.Time `json:"expires_at"`
-	PromptHash string    `json:"prompt_hash"`
-	ThreadID   string    `json:"thread_id,omitempty"`
-	TurnID     string    `json:"turn_id,omitempty"`
+	preview      string    // Owner's WeChat excerpt, kept in memory only for busy feedback.
+	ScreenHash   string    `json:"screen_hash,omitempty"` // Matches the submitted prompt after TUI line wrapping.
+	SubmittedAt  time.Time `json:"submitted_at,omitzero"`
+	NextReminder time.Time `json:"next_reminder,omitzero"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	PromptHash   string    `json:"prompt_hash"`
+	ThreadID     string    `json:"thread_id,omitempty"`
+	TurnID       string    `json:"turn_id,omitempty"`
 }
 
 func promptDigest(text string) string {
@@ -50,7 +53,7 @@ func (m *Manager) armCodexReply(b *Binding, request, prompt, preview string) err
 	b.LastActivity = now
 	b.CodexReplies[request] = CodexReply{
 		ExpiresAt: now.Add(DefaultIdleTimeout), PromptHash: promptDigest(prompt), ThreadID: b.CodexThread,
-		preview: preview, screenHash: promptDigest(strings.Join(strings.Fields(prompt), "")),
+		preview: preview, ScreenHash: promptDigest(strings.Join(strings.Fields(prompt), "")),
 	}
 	if err := m.saveLocked(); err != nil {
 		delete(b.CodexReplies, request)
@@ -85,11 +88,16 @@ func (m *Manager) claimedCodexBinding(req ResultNotification) *Binding {
 }
 
 func (m *Manager) QueueCodexStop(ctx context.Context, req ResultNotification, send func(context.Context, string, string) error) bool {
-	if req.Source != "codex" || req.Text == "" || m.claimedCodexBinding(req) == nil {
+	if req.Source != "codex" {
+		return false
+	}
+	b := m.claimedCodexBinding(req)
+	if b == nil {
 		return false
 	}
 	m.mu.Lock()
-	if m.checkingStops[req.RequestID] {
+	r, ok := b.CodexReplies[req.RequestID]
+	if !ok || m.bindings[bindingKey(b.BotID, b.UserID)] != b || m.checkingStops[req.RequestID] {
 		m.mu.Unlock()
 		return false
 	}
@@ -97,6 +105,11 @@ func (m *Manager) QueueCodexStop(ctx context.Context, req ResultNotification, se
 		m.checkingStops = make(map[string]bool)
 	}
 	m.checkingStops[req.RequestID] = true
+	if !r.NextReminder.IsZero() {
+		r.NextReminder = time.Time{}
+		b.CodexReplies[req.RequestID] = r
+		m.saveLocked()
+	}
 	m.mu.Unlock()
 	log.Printf("[terminal] Codex Stop received time_ms=%d request=%.8s", m.now().UnixMilli(), req.RequestID)
 	go func() {
@@ -166,6 +179,7 @@ func (m *Manager) HandleCodexHook(req ResultNotification) (bot, user string, sen
 		if !ok || b.SessionID != req.SessionID || b.CodexThread != req.ThreadID || reply.ThreadID != req.ThreadID || !config.IsOwner(b.UserID) || m.expireStaleLocked(key) || !m.now().Before(reply.ExpiresAt) {
 			continue
 		}
+		previous := maps.Clone(b.CodexReplies)
 		switch req.Source {
 		case "codex-submit":
 			if reply.TurnID != "" || reply.PromptHash != req.PromptHash {
@@ -174,9 +188,14 @@ func (m *Manager) HandleCodexHook(req ResultNotification) (bot, user string, sen
 			for id, other := range b.CodexReplies {
 				if other.ThreadID == req.ThreadID && other.TurnID == req.TurnID {
 					delete(b.CodexReplies, id)
+				} else if other.ThreadID == req.ThreadID && !other.NextReminder.IsZero() {
+					other.NextReminder = time.Time{}
+					b.CodexReplies[id] = other
 				}
 			}
 			reply.TurnID = req.TurnID
+			reply.SubmittedAt = m.now()
+			reply.NextReminder = reply.SubmittedAt.Add(time.Minute)
 			b.CodexReplies[req.RequestID] = reply
 		case "codex", "codex-cancel":
 			if reply.ThreadID != req.ThreadID || reply.TurnID != req.TurnID {
@@ -187,6 +206,7 @@ func (m *Manager) HandleCodexHook(req ResultNotification) (bot, user string, sen
 			return
 		}
 		if err = m.saveLocked(); err != nil {
+			b.CodexReplies = previous
 			return
 		}
 		log.Printf("[terminal] matched WeChat Codex callback event=%s time_ms=%d request=%.8s turn=%s", req.Source, m.now().UnixMilli(), req.RequestID, req.TurnID)

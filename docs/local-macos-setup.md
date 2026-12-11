@@ -46,7 +46,7 @@
 1. **让 WeClaw 找到终端。** 本机 iTerm2 偏好 `EnableAPIServer` 为 `1`。助手运行相邻项目的 `scripts/iterm_bridge.py`，连接 iTerm2 后在回环地址监听 18033，并写入 `~/.weclaw/iterm-bridge.json`。文件含地址、进程号和桥接令牌，重建时由助手重新生成。
 2. **登录时自动启动。** 用户图形登录后，`ai.weclaw.iterm-bridge` 使用固定的 `~/.weclaw/iterm-venv/bin/python` 启动助手。若 iTerm2 尚未运行，启动命令会在后台打开它；若助手退出，launchd 会重新启动，连续启动的节流间隔为 15 秒。临时希望保持 iTerm2 关闭时，先按下文停用助手。日志在 `~/Library/Logs/weclaw/iterm-bridge.log` 和 `iterm-bridge.err.log`。
 3. **让 Codex 上报两类事件。** 个人 `~/.codex/hooks.json` 的 `UserPromptSubmit` 和 `Stop` 各有一条 `command` 类型的 Hook，命令都是 `/opt/homebrew/bin/weclaw codex-hook`，超时均为 12 秒。前者认领微信提交的轮次，后者取回该轮答案。两条 Hook 与其他个人 Hook 并存；迁移时合并到对应事件，在新环境核对各自已启用、已信任。信任状态位于个人 `~/.codex/config.toml` 的 `hooks.state`。原机还有一份改动前的 `hooks.json.before-weclaw-*.bak`。
-4. **重新绑定后验证。** `~/.weclaw/terminal_state.json` 记录管理员绑定及待回传的轮次。换机后用微信 `/ls`、`/use` 选择实际窗口。主服务从该窗格的 `/status` 核对聊天编号，Hook 只向本机 18011 的 `/api/internal/terminal/result` 回调。验收应看到微信提问只回一条，电脑直接输入的提问留在电脑上。
+4. **重新绑定后验证。** `~/.weclaw/terminal_state.json` 记录管理员绑定及待回传的轮次。换机后用微信 `/ls`、`/use` 选择实际窗口。主服务从该窗格的 `/status` 核对聊天编号，Hook 只向本机 18011 的 `/api/internal/terminal/result` 回调。微信提交成功后应收到一条带窗口信息的回执，正式答案只回一份。长任务在第 1 分钟及此后每 5 分钟核对窗口状态并提醒。重复选同窗保留提醒，切窗或退出后停止。电脑直接输入的提问留在电脑上。
 
 ### 换机安装与停用终端桥接
 

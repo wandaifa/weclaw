@@ -136,6 +136,12 @@ func (m *accountManager) Statuses() []api.AccountStatus {
 	return statuses
 }
 
+func (m *accountManager) clients() []*ilink.Client {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.clientsLocked()
+}
+
 func (m *accountManager) clientsLocked() []*ilink.Client {
 	clients := make([]*ilink.Client, 0, len(m.order))
 	for _, botID := range m.order {

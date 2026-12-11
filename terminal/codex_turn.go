@@ -60,7 +60,7 @@ func (m *Manager) explainBusy(ctx context.Context, b *Binding, cause error, curr
 	m.mu.Lock()
 	r, ok := b.CodexReplies[busy.request]
 	if err == nil && strings.EqualFold(s.JobName, "codex") && m.bindings[bindingKey(b.BotID, b.UserID)] == b &&
-		ok && r.preview != "" && r.screenHash == busy.screenHash && r.ThreadID == b.CodexThread && r.TurnID != "" && m.now().Before(r.ExpiresAt) && !m.checkingStops[busy.request] {
+		ok && r.preview != "" && r.ScreenHash == busy.screenHash && r.ThreadID == b.CodexThread && r.TurnID != "" && m.now().Before(r.ExpiresAt) && !m.checkingStops[busy.request] {
 		task = "你之前发的「" + r.preview + "」"
 	}
 	m.mu.Unlock()

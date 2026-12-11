@@ -632,56 +632,7 @@ func runStart(cmd *cobra.Command, args []string) error {
 			Replaced: result.Replaced,
 		}, nil
 	})
-	sendResult := func(ctx context.Context, clients []*ilink.Client, req terminal.ResultNotification, botID, userID string) error {
-		client, err := ilink.SelectClient(clients, botID)
-		if err != nil {
-			return err
-		}
-		contextToken, tokenErr := messaging.LatestInboundContextToken(ctx, client.BotID(), userID)
-		if tokenErr != nil {
-			log.Printf("[terminal] load owner reply context failed: %v", tokenErr)
-			contextToken = ""
-		}
-		reply := messaging.FormatTerminalResult(req)
-		if err := messaging.SendTextReply(ctx, client, userID, reply, contextToken, "", messaging.ReplyMeta{Agent: "terminal", RawMarkdown: true}); err != nil {
-			return err
-		}
-		if req.Source == "codex" {
-			log.Printf("[terminal] reply sent time_ms=%d request=%.8s", time.Now().UnixMilli(), req.RequestID)
-		}
-		return nil
-	}
-	serviceCtx := ctx
-	apiServer.SetTerminalResultController(func(ctx context.Context, clients []*ilink.Client, req terminal.ResultNotification) (string, error) {
-		if req.Source == "codex" {
-			queued := terminalMgr.QueueCodexStop(serviceCtx, req, func(ctx context.Context, botID, userID string) error {
-				return sendResult(ctx, clients, req, botID, userID)
-			})
-			if queued {
-				return "accepted", nil
-			}
-			return "ignored", nil
-		}
-		var botID, userID string
-		var ok bool
-		switch req.Source {
-		case "codex-submit", "codex-cancel":
-			var err error
-			botID, userID, ok, err = terminalMgr.HandleCodexHook(req)
-			if err != nil {
-				return "", err
-			}
-			if !ok && botID != "" {
-				return "accepted", nil
-			}
-		default:
-			botID, userID, ok = terminalMgr.LookupBoundOwner(req.SessionID)
-		}
-		if !ok {
-			return "ignored", nil
-		}
-		return "sent", sendResult(ctx, clients, req, botID, userID)
-	})
+	apiServer.SetTerminalResultController(terminalResultController(ctx, terminalMgr, accountManager.clients))
 	go func() {
 		if err := apiServer.Run(ctx); err != nil {
 			log.Printf("API server error: %v", err)
@@ -692,6 +643,55 @@ func runStart(cmd *cobra.Command, args []string) error {
 	handler.WaitForDrain(5 * time.Second)
 	log.Println("All monitors stopped")
 	return nil
+}
+
+func terminalResultController(serviceCtx context.Context, terminalMgr *terminal.Manager, currentClients func() []*ilink.Client) api.TerminalResultController {
+	sendTerminalText := func(ctx context.Context, clients []*ilink.Client, botID, userID, text string) error {
+		client, err := ilink.SelectClient(clients, botID)
+		if err != nil {
+			return err
+		}
+		contextToken, tokenErr := messaging.LatestInboundContextToken(ctx, client.BotID(), userID)
+		if tokenErr != nil {
+			log.Printf("[terminal] load owner reply context failed: %v", tokenErr)
+			contextToken = ""
+		}
+		return messaging.SendTextReply(ctx, client, userID, text, contextToken, "", messaging.ReplyMeta{Agent: "terminal", RawMarkdown: true})
+	}
+	sendNotice := func(ctx context.Context, botID, userID, text string) error {
+		return sendTerminalText(ctx, currentClients(), botID, userID, text)
+	}
+	go terminalMgr.RunCodexReminders(serviceCtx, sendNotice)
+	return func(ctx context.Context, clients []*ilink.Client, req terminal.ResultNotification) (string, error) {
+		if req.Source == "codex" {
+			queued := terminalMgr.QueueCodexStop(serviceCtx, req, func(ctx context.Context, botID, userID string) error {
+				err := sendTerminalText(ctx, clients, botID, userID, messaging.FormatTerminalResult(req))
+				if err == nil {
+					log.Printf("[terminal] reply sent time_ms=%d request=%.8s", time.Now().UnixMilli(), req.RequestID)
+				}
+				return err
+			})
+			if queued {
+				return "accepted", nil
+			}
+			return "ignored", nil
+		}
+		if req.Source == "codex-submit" || req.Source == "codex-cancel" {
+			accepted, err := terminalMgr.HandleCodexInput(serviceCtx, req, sendNotice)
+			if err != nil {
+				return "", err
+			}
+			if accepted {
+				return "accepted", nil
+			}
+			return "ignored", nil
+		}
+		botID, userID, ok := terminalMgr.LookupBoundOwner(req.SessionID)
+		if !ok {
+			return "ignored", nil
+		}
+		return "sent", sendTerminalText(ctx, clients, botID, userID, messaging.FormatTerminalResult(req))
+	}
 }
 
 // runMonitorWithRestart runs a monitor with automatic restart on failure.

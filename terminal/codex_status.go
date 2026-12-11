@@ -15,7 +15,10 @@ var errCodexBinding = errors.New("终端绑定已改变，请重新选择会话�
 
 // Keep only the marker and digest from the last visible user turn in this busy
 // frame. Terminal output and local prompts must never become reply excerpts.
-type workingPane struct{ request, screenHash string }
+type workingPane struct {
+	request, screenHash string
+	hasPrompt           bool
+}
 
 func (workingPane) Error() string { return codexWorking.Error() }
 func (workingPane) Unwrap() error { return codexWorking }
@@ -47,12 +50,12 @@ func visibleWorkingPane(screen string) workingPane {
 			if at >= 0 {
 				id := s[at+len(requestPrefix) : len(s)-1]
 				if _, err := uuid.Parse(id); err == nil {
-					return workingPane{id, promptDigest(s)}
+					return workingPane{request: id, screenHash: promptDigest(s), hasPrompt: true}
 				}
 			}
 		}
 	}
-	return workingPane{}
+	return workingPane{hasPrompt: true}
 }
 
 type composerError string
