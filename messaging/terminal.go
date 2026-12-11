@@ -36,13 +36,28 @@ func (h *Handler) terminalManager() *terminal.Manager {
 
 var errTerminalInterrupt = errors.New("收到终端控制指令，本轮图文转发已中断。")
 
+type useSelection struct {
+	id  string
+	err error
+}
+type useSelectionKey struct{}
+
+func useIndex(text string) (int, bool) {
+	cmd := strings.Fields(text)
+	if len(cmd) != 2 || cmd[0] != "/use" {
+		return 0, false
+	}
+	i, err := strconv.Atoi(cmd[1])
+	return i, err == nil && i > 0
+}
+
 func interruptsTerminalTurn(text string) bool {
 	fields := strings.Fields(text)
 	if len(fields) == 0 {
 		return false
 	}
 	switch fields[0] {
-	case "/use", "/new", "/exit", "/close", "/key":
+	case "/new", "/exit", "/close", "/key":
 		return true
 	}
 	return false
@@ -142,8 +157,11 @@ func (h *Handler) handleOwnerTerminal(ctx context.Context, client *ilink.Client,
 
 	// Terminal-mode-only control commands.
 	if trimmed == "/exit" {
-		mgr.Exit(botID, userID)
+		_, pending := mgr.ExitWithStatus(botID, userID)
 		reply := "已退出终端模式，回到聊天模式（终端窗口仍在电脑上运行）。\n发送 /ls 查看会话 · /use 编号 重新接入"
+		if pending {
+			reply += "\n上条消息已提交，答案将留在原终端。"
+		}
 		h.sendTerminalReply(ctx, client, userID, reply, msg.ContextToken, clientID)
 		return true
 	}
@@ -272,12 +290,15 @@ func (h *Handler) handleSharedTerminalCommand(ctx context.Context, mgr *terminal
 	}
 
 	if trimmed == "/use" || strings.HasPrefix(trimmed, "/use ") {
-		arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/use"))
-		idx, err := strconv.Atoi(arg)
-		if err != nil || idx <= 0 {
+		idx, ok := useIndex(trimmed)
+		if !ok {
 			return "用法：/use 编号（例如 /use 1），先发 /ls 查看编号", true
 		}
-		sess, err := mgr.UseSession(ctx, botID, userID, idx)
+		selection, _ := ctx.Value(useSelectionKey{}).(useSelection)
+		if selection.err != nil {
+			return selection.err.Error(), true
+		}
+		sess, err := mgr.UseSelectedSession(ctx, botID, userID, idx, selection.id)
 		if err != nil {
 			return fmt.Sprintf("切换会话失败：%v", err), true
 		}
@@ -287,13 +308,28 @@ func (h *Handler) handleSharedTerminalCommand(ctx context.Context, mgr *terminal
 			job = "-"
 		}
 		footer := terminalBoundFooter
-		if job == "codex" && sess.CodexThread == "" {
-			footer = "已绑定窗格，尚未核实 Codex 聊天。请等输入框空闲后发消息。\n" + footer
+		if job == "codex" {
+			footer = "/snap 看进度 · /ls 查看会话 · /exit 退出终端模式"
+			if sess.CheckingReply {
+				footer = "Codex 已回答，等待核对终端。若有选择面板，请先在原窗口处理。\n" + footer
+			} else if sess.AwaitingReply {
+				footer = "上条微信消息已提交，正在等回复。\n" + footer
+			} else if sess.CodexThread == "" {
+				footer = "已绑定窗格，聊天编号待核实。\n" + footer
+			}
 		}
-		if strings.TrimSpace(sess.Title) != "" {
-			return fmt.Sprintf("已切换到会话 %d：**%s** · %s — %s\n%s", idx, proj, job, strings.TrimSpace(sess.Title), footer), true
+		if sess.LeftSubmitted {
+			footer += "\n上条消息已提交，答案将留在原终端。"
 		}
-		return fmt.Sprintf("已切换到会话 %d：**%s** · %s\n%s", idx, proj, job, footer), true
+		verb := "已切换到会话"
+		if sess.AlreadyBound {
+			verb = "当前已是会话"
+		}
+		title := strings.TrimSpace(sess.Title)
+		if title != "" {
+			title = " — " + title
+		}
+		return fmt.Sprintf("%s %d：**%s** · %s%s\n%s", verb, idx, proj, job, title, footer), true
 	}
 
 	if trimmed == "/close" || strings.HasPrefix(trimmed, "/close ") {

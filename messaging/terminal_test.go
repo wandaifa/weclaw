@@ -243,6 +243,69 @@ func TestSwitchWhileTerminalImageDownloads(t *testing.T) {
 	}
 }
 
+func TestRepeatUseDuringCodexInput(t *testing.T) {
+	for _, stage := range []string{"merge", "download", "pasted"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			entered, resume := make(chan struct{}), make(chan struct{})
+			pause := func() { close(entered); <-resume }
+			images := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if stage == "download" {
+					pause()
+				}
+				w.Write([]byte("fixture"))
+			}))
+			defer images.Close()
+			srv, replies := newFakeIlinkServer(t)
+			defer srv.Close()
+			client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "test@im.bot", BotToken: "test", BaseURL: srv.URL})
+			ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+			b := &imageTermBridge{fakeTermBridge: fakeTermBridge{sessions: []terminal.SessionInfo{{Index: 3, SessionID: "pane", JobName: "codex"}}}}
+			if stage == "pasted" {
+				b.onPaste = func() {
+					if len(b.payloads) == 1 {
+						pause()
+					}
+				}
+			}
+			mgr := terminal.NewManager(b, "")
+			if _, err := mgr.UseSession(ctx, client.BotID(), owner, 3); err != nil {
+				t.Fatal(err)
+			}
+			h := newTestHandler()
+			h.mergeSettings = MergeSettings{IdleDelay: 10 * time.Millisecond, MaxWait: time.Second, MaxMessages: 10, MaxChars: 4000}
+			h.SetTerminalManager(mgr)
+			img := makeWeChatTextMsg(1, owner, "")
+			img.ItemList = []ilink.MessageItem{{Type: ilink.ItemTypeImage, ImageItem: &ilink.ImageItem{URL: images.URL}}}
+			h.HandleMessage(ctx, client, img)
+			if stage == "merge" {
+				for i := 0; i < 3; i++ {
+					h.HandleMessage(ctx, client, makeWeChatTextMsg(int64(100+i), owner, "/use 3"))
+				}
+				close(entered)
+			}
+			h.HandleMessage(ctx, client, makeWeChatTextMsg(2, owner, "测试图文"))
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				close(resume)
+				t.Fatal("did not reach " + stage)
+			}
+			for i, cmd := range []string{"/use 3", "/use 3", "/use 3", "/use", "/use 99", "/codex"} {
+				h.HandleMessage(ctx, client, makeWeChatTextMsg(int64(i+3), owner, cmd))
+			}
+			close(resume)
+			h.waitForIdle()
+			if len(b.paths) != 1 || !slices.Equal(b.payloads, []string{"测试图文"}) || !slices.Equal(b.sentKeys, []string{"pane:enter"}) || len(b.sentTexts) != 2 {
+				t.Fatalf("stage=%s paths=%d payloads=%v enter=%v text writes=%d", stage, len(b.paths), b.payloads, b.sentKeys, len(b.sentTexts))
+			}
+			if !strings.Contains(strings.Join(replies.snapshot(), "\n"), "已在运行") {
+				t.Fatal("missing already-running reply")
+			}
+		})
+	}
+}
+
 func (f *fakeTermBridge) ListSessions(context.Context) ([]terminal.SessionInfo, error) {
 	return append([]terminal.SessionInfo(nil), f.sessions...), nil
 }

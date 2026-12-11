@@ -170,6 +170,7 @@ func DefaultMergeSettings() MergeSettings {
 }
 
 type chatQueue struct {
+	admit            sync.Mutex // preserve arrival order while resolving /use outside mu
 	mu               sync.Mutex
 	jobs             []chatJob
 	wake             chan struct{}
@@ -178,19 +179,21 @@ type chatQueue struct {
 	waitNoticeDone   chan struct{}
 	currentContext   context.Context
 	terminalEpoch    uint64
+	plannedPane      string // last admitted /use, in arrival order until the queue drains
 	cancelTerminal   context.CancelCauseFunc
 }
 
 type chatJob struct {
-	ctx           context.Context
-	client        *ilink.Client
-	msg           ilink.WeixinMessage
-	text          string
-	mergeable     bool
-	terminalEpoch uint64
-	sourceMsgs    []ilink.WeixinMessage
-	leases        []*ilink.MessageLease
-	run           func()
+	ctx             context.Context
+	client          *ilink.Client
+	msg             ilink.WeixinMessage
+	text            string
+	mergeable       bool
+	passDuringMerge bool // an existing pane was selected again, or the selection was invalid
+	terminalEpoch   uint64
+	sourceMsgs      []ilink.WeixinMessage
+	leases          []*ilink.MessageLease
+	run             func()
 }
 
 // NewHandler creates a new message handler.
@@ -879,6 +882,20 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 func (h *Handler) enqueueChat(key string, job chatJob) (queued, notifyOverload bool) {
 	value, _ := h.chatQueues.LoadOrStore(key, &chatQueue{wake: make(chan struct{}, 1)})
 	queue := value.(*chatQueue)
+	queue.admit.Lock()
+	defer queue.admit.Unlock()
+	var selection *useSelection
+	ownerControl := config.IsOwner(job.msg.FromUserID) && job.client != nil && extractImage(job.msg) == nil
+	cmd := strings.TrimSpace(job.text)
+	mgr := h.terminalManager()
+	if ownerControl && mgr != nil && (cmd == "/use" || strings.HasPrefix(cmd, "/use ")) {
+		job.passDuringMerge = true
+		if index, valid := useIndex(cmd); valid && !mgr.HasPendingConfirm(job.client.BotID(), job.msg.FromUserID) {
+			target, err := mgr.ResolveSelection(job.ctx, job.client.BotID(), job.msg.FromUserID, index)
+			selection = &useSelection{target.SessionID, err}
+			job.ctx = context.WithValue(job.ctx, useSelectionKey{}, *selection)
+		}
+	}
 	queue.mu.Lock()
 	if len(queue.jobs) >= maxQueuedMessages {
 		notifyOverload = !queue.overloadNotified
@@ -895,10 +912,24 @@ func (h *Handler) enqueueChat(key string, job chatJob) (queued, notifyOverload b
 			queue.waitNoticeDone = noticeDone
 		}
 	}
-	if config.IsOwner(job.msg.FromUserID) && interruptsTerminalTurn(job.text) && extractImage(job.msg) == nil {
-		queue.terminalEpoch++
-		if queue.cancelTerminal != nil {
-			queue.cancelTerminal(errTerminalInterrupt)
+	if ownerControl {
+		interrupt := interruptsTerminalTurn(cmd)
+		if selection != nil && selection.err == nil {
+			prior := queue.plannedPane
+			if prior == "" {
+				prior, _ = mgr.CurrentSessionID(job.client.BotID(), job.msg.FromUserID)
+			}
+			interrupt = prior != selection.id
+			job.passDuringMerge = !interrupt
+			queue.plannedPane = selection.id
+		} else if interrupt && !strings.HasPrefix(cmd, "/key ") {
+			queue.plannedPane = ""
+		}
+		if interrupt {
+			queue.terminalEpoch++
+			if queue.cancelTerminal != nil {
+				queue.cancelTerminal(errTerminalInterrupt)
+			}
 		}
 	}
 	job.terminalEpoch = queue.terminalEpoch
@@ -960,6 +991,7 @@ func (h *Handler) runChatQueue(queue *chatQueue) {
 		queue.mu.Lock()
 		if len(queue.jobs) == 0 {
 			queue.running = false
+			queue.plannedPane = ""
 			queue.currentContext = nil
 			queue.mu.Unlock()
 			return
@@ -1088,8 +1120,14 @@ func (h *Handler) mergeQueuedText(queue *chatQueue, first chatJob) chatJob {
 		case <-queue.wake:
 			queue.mu.Lock()
 			merged := false
-			for len(queue.jobs) > 0 && len(batch) < settings.MaxMessages {
-				next := queue.jobs[0]
+			terminalWaiting := queue.cancelTerminal != nil
+			pos := 0
+			for pos < len(queue.jobs) && len(batch) < settings.MaxMessages {
+				next := queue.jobs[pos]
+				if terminalWaiting && next.passDuringMerge {
+					pos++
+					continue
+				}
 				if !next.mergeable {
 					break
 				}
@@ -1100,7 +1138,7 @@ func (h *Handler) mergeQueuedText(queue *chatQueue, first chatJob) chatJob {
 				if nextLen > 0 && chars == 0 && nextLen > settings.MaxChars {
 					break
 				}
-				queue.jobs = queue.jobs[1:]
+				queue.jobs = slices.Delete(queue.jobs, pos, pos+1)
 				batch = append(batch, next)
 				if nextLen > 0 {
 					if chars > 0 {
@@ -1111,8 +1149,7 @@ func (h *Handler) mergeQueuedText(queue *chatQueue, first chatJob) chatJob {
 				}
 				merged = true
 			}
-			atBoundary := len(queue.jobs) > 0 && !queue.jobs[0].mergeable
-			terminalWaiting := queue.cancelTerminal != nil
+			atBoundary := pos < len(queue.jobs) && !queue.jobs[pos].mergeable
 			queue.mu.Unlock()
 			if terminalWaiting && atBoundary {
 				return mergedBatchJob(batch)
