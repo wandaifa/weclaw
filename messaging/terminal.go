@@ -180,11 +180,16 @@ func (h *Handler) handleOwnerTerminal(ctx context.Context, client *ilink.Client,
 	// Exact /codex, /claude, or /agy (case-insensitive) launches that CLI in the bound window.
 	if strings.EqualFold(trimmed, "/codex") || strings.EqualFold(trimmed, "/claude") || strings.EqualFold(trimmed, "/agy") {
 		cmdName := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
-		if _, err := mgr.SendInput(ctx, botID, userID, cmdName, false); err != nil {
-			h.sendTerminalReply(ctx, client, userID, fmt.Sprintf("启动 %s 失败：%v", cmdName, err), msg.ContextToken, clientID)
+		running, err := mgr.LaunchCLI(ctx, botID, userID, cmdName)
+		if err != nil {
+			h.sendTerminalReply(ctx, client, userID, err.Error(), msg.ContextToken, clientID)
 			return true
 		}
-		reply := fmt.Sprintf("已在当前终端启动 %s。\n直接发消息即可与 %s 对话 · %s", cmdName, cmdName, terminalResultFooter)
+		if running {
+			h.sendTerminalReply(ctx, client, userID, "当前窗口已在运行 "+cmdName+"。发 /snap 可查看进度。", msg.ContextToken, clientID)
+			return true
+		}
+		reply := fmt.Sprintf("已向当前终端提交 %s 启动命令。\n%s", cmdName, terminalResultFooter)
 		h.sendTerminalReply(ctx, client, userID, reply, msg.ContextToken, clientID)
 		return true
 	}

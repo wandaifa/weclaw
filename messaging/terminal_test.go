@@ -252,6 +252,7 @@ func (f *fakeTermBridge) NewSession(_ context.Context, cwd string) (terminal.Ses
 	if cwd != "" {
 		s.Path = cwd
 	}
+	f.sessions = append(f.sessions, s)
 	return s, nil
 }
 

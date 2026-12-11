@@ -434,6 +434,35 @@ type SendCommandResult struct {
 	JobName        string
 }
 
+// LaunchCLI pins the shell check and write to the same live binding.
+func (m *Manager) LaunchCLI(ctx context.Context, botID, userID, name string) (alreadyRunning bool, err error) {
+	if name != "codex" && name != "claude" && name != "agy" {
+		return false, fmt.Errorf("未知的终端程序")
+	}
+	m.codexUI.Lock()
+	defer m.codexUI.Unlock()
+	id, ok := m.CurrentSessionID(botID, userID)
+	if !ok {
+		return false, errCodexBinding
+	}
+	job, err := m.BoundJob(ctx, botID, userID, id)
+	if err != nil {
+		return false, err
+	}
+	if job == name {
+		return true, nil
+	}
+	if job == "" || !IsShellJob(job) {
+		return false, fmt.Errorf("请先绑定显示 shell 提示符的终端，再启动 %s。", name)
+	}
+	if _, err = m.bridge.SendText(ctx, id, name, true); err != nil {
+		return false, err
+	}
+	m.touch(botID, userID)
+	log.Printf("[terminal] audit event=launch_cli session=%s program=%s", id, name)
+	return false, nil
+}
+
 // SendInput sends text to the currently bound session. When the bound session
 // appears to be at a shell prompt (or job lookup is unavailable/unknown) and
 // checkDanger is true, dangerous shell commands pause for confirmation.
