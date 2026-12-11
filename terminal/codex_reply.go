@@ -18,6 +18,8 @@ import (
 const requestPrefix = "[weclaw:"
 
 type CodexReply struct {
+	preview    string    // Owner's WeChat excerpt, kept in memory only for busy feedback.
+	screenHash string    // Matches the submitted prompt after TUI line wrapping.
 	ExpiresAt  time.Time `json:"expires_at"`
 	PromptHash string    `json:"prompt_hash"`
 	ThreadID   string    `json:"thread_id,omitempty"`
@@ -29,7 +31,7 @@ func promptDigest(text string) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func (m *Manager) armCodexReply(b *Binding, request, prompt string) error {
+func (m *Manager) armCodexReply(b *Binding, request, prompt, preview string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := bindingKey(b.BotID, b.UserID)
@@ -46,7 +48,10 @@ func (m *Manager) armCodexReply(b *Binding, request, prompt string) error {
 		}
 	}
 	b.LastActivity = now
-	b.CodexReplies[request] = CodexReply{ExpiresAt: now.Add(DefaultIdleTimeout), PromptHash: promptDigest(prompt), ThreadID: b.CodexThread}
+	b.CodexReplies[request] = CodexReply{
+		ExpiresAt: now.Add(DefaultIdleTimeout), PromptHash: promptDigest(prompt), ThreadID: b.CodexThread,
+		preview: preview, screenHash: promptDigest(strings.Join(strings.Fields(prompt), "")),
+	}
 	if err := m.saveLocked(); err != nil {
 		delete(b.CodexReplies, request)
 		return err

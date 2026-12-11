@@ -2,6 +2,7 @@ package messaging
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -90,11 +91,82 @@ func (b *imageTermBridge) Snap(context.Context, string) (string, error) {
 		rows := []string{"Server: local", "Directory: here", "Session: 00000000-0000-4000-8000-000000000123"}
 		return ">_ Session status\nOverview   Configuration   Session\n" + rows[b.status-2] + "\n←/→ tabs · esc close", nil
 	}
+	if b.snapText != "" {
+		return b.snapText, nil
+	}
 	draft := b.draft
 	if draft == "" {
 		draft = "Ask Codex to do anything"
 	}
 	return "› [Image #1] old question\n• old answer\n\n› " + draft + "\n\n  ? for shortcuts", nil
+}
+
+func TestWeChatCodexBusyFeedback(t *testing.T) {
+	for _, mode := range []string{"WeChat", "pinned", "local", "marker in local text", "unconfirmed", "scrolled", "restarted"} {
+		t.Run(mode, func(t *testing.T) {
+			srv, replies := newFakeIlinkServer(t)
+			defer srv.Close()
+			client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "busy@im.bot", BotToken: "test", BaseURL: srv.URL})
+			ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+			b := &imageTermBridge{fakeTermBridge: fakeTermBridge{sessions: []terminal.SessionInfo{{Index: 6, SessionID: "pane", JobName: "codex"}}}}
+			state := filepath.Join(t.TempDir(), "binding.json")
+			m := terminal.NewManager(b, state)
+			pane, err := m.UseSession(ctx, client.BotID(), owner, 6)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := newTestHandler()
+			h.SetTerminalManager(m)
+			h.mergeSettings = MergeSettings{IdleDelay: time.Millisecond, MaxWait: time.Second, MaxMessages: 10, MaxChars: 4000}
+			first := "代码逐项提交一下"
+			h.HandleMessage(ctx, client, makeWeChatTextMsg(1, owner, first))
+			h.waitForIdle()
+			prompt := strings.TrimSpace(b.draft)
+			if !strings.HasPrefix(prompt, first+"\n[weclaw:") {
+				t.Fatal("initial prompt was not submitted")
+			}
+			if mode != "unconfirmed" {
+				event, _ := json.Marshal(map[string]string{"hook_event_name": "UserPromptSubmit", "session_id": pane.CodexThread, "turn_id": "turn", "prompt": prompt})
+				req, err := terminal.CodexHookNotification(state, strings.NewReader(string(event)))
+				if err != nil || req == nil {
+					t.Fatalf("submit hook: %v", err)
+				}
+				if _, _, _, err = m.HandleCodexHook(*req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.snapText = "› " + strings.ReplaceAll(prompt, "\n", "\n  ") + "\n\n"
+			if mode == "pinned" {
+				b.snapText = "› " + strings.Join(strings.Fields(prompt), " ") + "\n    30 +example\n"
+			}
+			if mode == "marker in local text" {
+				b.snapText = strings.Replace(b.snapText, first, "私人本机任务", 1)
+			}
+			if mode == "local" {
+				b.snapText += "› 私人本机任务\n\n"
+			}
+			if mode == "scrolled" {
+				b.snapText = "• Running a command\n\n"
+			}
+			if mode == "restarted" {
+				h.SetTerminalManager(terminal.NewManager(b, state))
+			}
+			b.snapText += "• Working (esc to interrupt)\n\n› Ask Codex to do anything\n\n ? for shortcuts"
+			h.HandleMessage(ctx, client, makeWeChatTextMsg(2, owner, "Hi"))
+			h.waitForIdle()
+			out := replies.snapshot()
+			if len(out) != 1 {
+				t.Fatalf("got %d replies: %v", len(out), out)
+			}
+			want := "6 号窗口正在处理其他任务。"
+			if mode == "WeChat" || mode == "pinned" {
+				want = "6 号窗口正在处理你之前发的「" + first + "」。"
+			}
+			if !strings.Contains(out[0], want) || !strings.Contains(out[0], "刚发的「Hi」未提交") || !strings.Contains(out[0], "/snap") || strings.Contains(out[0], "私人本机任务") || strings.Contains(out[0], "[weclaw:") || len(b.sentKeys) != 1 {
+				t.Fatalf("unexpected busy feedback %q, keys %v", out[0], b.sentKeys)
+			}
+		})
+	}
 }
 
 func TestCodexTerminalImageTurns(t *testing.T) {

@@ -12,6 +12,28 @@ import (
 	"github.com/fastclaw-ai/weclaw/config"
 )
 
+func TestBusyFeedbackExcerptAndMarker(t *testing.T) {
+	long := strings.Repeat("晚秋", 20)
+	if got := weChatExcerpt(long, 0); got != strings.Repeat("晚秋", 16)+"…" {
+		t.Fatalf("long excerpt: %q", got)
+	}
+	if got := weChatExcerpt("不要显示引用正文", 2); got != "2 张图片" {
+		t.Fatal(got)
+	}
+	if got := weChatExcerpt("Hi\n  梁师傅", 0); got != "Hi 梁师傅" {
+		t.Fatal(got)
+	}
+	const request = "e1611866-c8fd-4f67-a073-8e8d5a996f76"
+	screen := "› 第一段\n\n  第二段\n  [weclaw:" + request[:22] + "\n  " + request[22:] + "]\n\n• Working (esc to interrupt)\n\n› Ask Codex to do anything"
+	if got := visibleWorkingPane(screen).request; got != request {
+		t.Fatalf("wrapped marker: %q", got)
+	}
+	screen = "› 电脑上的私人任务\n\n• Output\n  [weclaw:" + request + "]\n\n• Working (esc to interrupt)\n\n› Ask Codex to do anything"
+	if got := visibleWorkingPane(screen).request; got != "" {
+		t.Fatalf("accepted marker from tool output: %q", got)
+	}
+}
+
 func TestWeChatCodexReplyScope(t *testing.T) {
 	for _, scenario := range []string{"delivered", "mixed draft", "local steer", "same pane", "switch back", "exit and return", "expired"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -27,7 +49,7 @@ func TestWeChatCodexReplyScope(t *testing.T) {
 			const prompt = "[Image #1] 同一个问题\n[weclaw:fixture]"
 			b := mgr.currentBinding("bot", owner)
 			b.CodexThread = "thread"
-			if err := mgr.armCodexReply(b, request, prompt); err != nil {
+			if err := mgr.armCodexReply(b, request, prompt, "同一个问题"); err != nil {
 				t.Fatal(err)
 			}
 			hook := func(name, thread, turn, text string) *ResultNotification {
@@ -198,7 +220,7 @@ func TestCodexStopChecksLiveThreadBeforeDelivery(t *testing.T) {
 	const original = "00000000-0000-4000-8000-000000000001"
 	binding := &Binding{BotID: "bot", UserID: owner, SessionID: "pane", CodexThread: original, LastActivity: time.Now()}
 	m.bindings[bindingKey("bot", owner)] = binding
-	if err := m.armCodexReply(binding, "sample", "test\n[weclaw:sample]"); err != nil {
+	if err := m.armCodexReply(binding, "sample", "test\n[weclaw:sample]", "test"); err != nil {
 		t.Fatal(err)
 	}
 	req := ResultNotification{Source: "codex-submit", SessionID: "pane", ThreadID: original, TurnID: "turn", RequestID: "sample", PromptHash: binding.CodexReplies["sample"].PromptHash}
@@ -251,7 +273,7 @@ func TestExitWhileCodexAnswerIsSent(t *testing.T) {
 		t.Fatal(err)
 	}
 	binding := m.currentBinding("bot", owner)
-	if err := m.armCodexReply(binding, "sample", "prompt"); err != nil {
+	if err := m.armCodexReply(binding, "sample", "prompt", "prompt"); err != nil {
 		t.Fatal(err)
 	}
 	req := ResultNotification{Source: "codex-submit", SessionID: "pane", ThreadID: s.CodexThread, TurnID: "turn", RequestID: "sample", PromptHash: promptDigest("prompt")}

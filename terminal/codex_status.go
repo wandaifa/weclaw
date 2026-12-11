@@ -13,6 +13,48 @@ import (
 var errCodexBusy = errors.New("Codex 输入框暂不可用")
 var errCodexBinding = errors.New("终端绑定已改变，请重新选择会话。")
 
+// Keep only the marker and digest from the last visible user turn in this busy
+// frame. Terminal output and local prompts must never become reply excerpts.
+type workingPane struct{ request, screenHash string }
+
+func (workingPane) Error() string { return codexWorking.Error() }
+func (workingPane) Unwrap() error { return codexWorking }
+
+func visibleWorkingPane(screen string) workingPane {
+	screen = "\n" + screen
+	composer := strings.LastIndex(screen, "\n›")
+	if composer < 0 {
+		return workingPane{}
+	}
+	history := screen[:composer]
+	start := strings.LastIndex(history, "\n› ")
+	if start < 0 {
+		return workingPane{}
+	}
+	// A user message may have several paragraphs. Codex indents its
+	// continuation lines; stop before any following assistant/tool output.
+	var prompt strings.Builder
+	for i, line := range strings.Split(history[start+len("\n› "):], "\n") {
+		if i > 0 && line != "" && !strings.HasPrefix(line, " ") {
+			break
+		}
+		prompt.WriteString(strings.Join(strings.Fields(line), ""))
+		// A pinned user turn can sit directly above indented tool output.
+		// End at the bridge suffix; the full prompt digest is checked later.
+		if strings.HasSuffix(strings.TrimSpace(line), "]") {
+			s := prompt.String()
+			at := strings.LastIndex(s, requestPrefix)
+			if at >= 0 {
+				id := s[at+len(requestPrefix) : len(s)-1]
+				if _, err := uuid.Parse(id); err == nil {
+					return workingPane{id, promptDigest(s)}
+				}
+			}
+		}
+	}
+	return workingPane{}
+}
+
 type composerError string
 
 func (e composerError) Error() string        { return string(e) }
@@ -81,6 +123,9 @@ func (m *Manager) requireIdleComposer(ctx context.Context, id string) error {
 			return err
 		}
 		err = composerState(screen)
+		if err == codexWorking {
+			return visibleWorkingPane(screen)
+		}
 		if err != codexUnrecognized && err != codexPanelOpen || time.Now().After(until) {
 			return err
 		}
