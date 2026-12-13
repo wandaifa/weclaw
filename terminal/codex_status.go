@@ -3,6 +3,7 @@ package terminal
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
 	"time"
 	"unicode"
@@ -65,7 +66,7 @@ func (e composerError) Is(target error) bool { return target == errCodexBusy }
 
 const (
 	codexWorking      composerError = "Codex 正在回答，本条未提交。发 /snap 可查看进度。"
-	codexHasDraft     composerError = "终端输入框里已有草稿，本条未提交，原草稿已保留。"
+	codexHasDraft     composerError = "终端输入框里已有草稿，本条未提交，原草稿已保留。发 /snap 查看，在电脑上处理草稿后再发。"
 	codexPanelOpen    composerError = "Codex 状态面板正在显示，本条未提交。发 /snap 可查看。"
 	codexSelection    composerError = "Codex 正在等待选择，本条未提交。发 /snap 查看终端提示。"
 	codexUnrecognized composerError = "暂时无法确认 Codex 输入框为空，本条未提交。发 /snap 可查看。"
@@ -207,9 +208,39 @@ func (m *Manager) checkCodexPane(ctx context.Context, b *Binding) error {
 	return ctx.Err()
 }
 
+// A timed-out write may still land. Inspect only the original Codex pane,
+// without opening /status, echoing screen text, retrying or pressing a key.
+func (m *Manager) writeError(ctx context.Context, b *Binding, cause error) error {
+	var timeout net.Error
+	if !errors.Is(cause, context.DeadlineExceeded) && !(errors.As(cause, &timeout) && timeout.Timeout()) {
+		return cause
+	}
+	const notice = "终端发送超时。"
+	unknown := errors.New(notice + "无法核实输入框状态，请先检查原窗口，避免重复发送。")
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if ctx.Err() != nil || m.checkCodexPane(ctx, b) != nil {
+		return unknown
+	}
+	screen, err := m.codexScreen(ctx, b.SessionID)
+	if err != nil || ctx.Err() != nil || m.currentBinding(b.BotID, b.UserID) != b {
+		return unknown
+	}
+	switch composerState(screen) {
+	case codexHasDraft:
+		return errors.New(notice + "输入框里有草稿，已保留。发 /snap 查看，在电脑上处理草稿后再发。")
+	case codexWorking:
+		return errors.New(notice + "Codex 正在处理任务，无法确认是否为本条。请先发 /snap 查看进度。")
+	case nil:
+		return errors.New(notice + "当前输入框为空，无法确认是否已提交。请先发 /snap 核对结果，避免重复发送。")
+	default:
+		return unknown
+	}
+}
+
 // Caller serializes access to the composer. Never press Enter on unverified text.
-func (m *Manager) readCodexThread(ctx context.Context, b *Binding) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+func (m *Manager) readCodexThread(parent context.Context, b *Binding) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
 	defer cancel()
 	id := b.SessionID
 	if err := m.checkCodexPane(ctx, b); err != nil {
@@ -219,7 +250,7 @@ func (m *Manager) readCodexThread(ctx context.Context, b *Binding) (string, erro
 		return "", err
 	}
 	if _, err := m.bridge.SendText(ctx, id, "/status", false); err != nil {
-		return "", err
+		return "", m.writeError(parent, b, err)
 	}
 	_, err := m.awaitCodexScreen(ctx, id, func(s string) bool {
 		draft, ok := codexDraft(s)
@@ -232,7 +263,7 @@ func (m *Manager) readCodexThread(ctx context.Context, b *Binding) (string, erro
 		return "", err
 	}
 	if err := m.bridge.SendKey(ctx, id, "enter"); err != nil {
-		return "", err
+		return "", m.writeError(parent, b, err)
 	}
 	screen, err := m.awaitCodexScreen(ctx, id, func(s string) bool { return statusPanel(s) != "" })
 	if err != nil {
@@ -259,7 +290,7 @@ func (m *Manager) readCodexThread(ctx context.Context, b *Binding) (string, erro
 			return "", err
 		}
 		if _, err := m.bridge.SendText(ctx, id, "\x1b[C", false); err != nil {
-			return "", err
+			return "", m.writeError(parent, b, err)
 		}
 		screen, err = m.awaitCodexScreen(ctx, id, func(s string) bool { return statusPanel(s) != panel })
 		if err != nil {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -36,6 +37,7 @@ type imageTermBridge struct {
 	payloads []string
 	onPaste  func()
 	status   int
+	timeout  string
 }
 
 func (b *imageTermBridge) SendText(_ context.Context, id, text string, submit bool) (terminal.SendResult, error) {
@@ -66,6 +68,9 @@ func (b *imageTermBridge) SendText(_ context.Context, id, text string, submit bo
 	if b.onPaste != nil {
 		b.onPaste()
 	}
+	if b.timeout == "paste" {
+		return terminal.SendResult{}, context.DeadlineExceeded
+	}
 	return terminal.SendResult{OK: true, SessionID: id, JobName: "codex"}, nil
 }
 
@@ -81,7 +86,11 @@ func (b *imageTermBridge) SendKey(ctx context.Context, id, key string) error {
 		}
 		return nil
 	}
-	return b.fakeTermBridge.SendKey(ctx, id, key)
+	err := b.fakeTermBridge.SendKey(ctx, id, key)
+	if b.timeout == "enter" && key == "enter" {
+		return context.DeadlineExceeded
+	}
+	return err
 }
 
 func (b *imageTermBridge) Snap(context.Context, string) (string, error) {
@@ -171,7 +180,7 @@ func TestWeChatCodexBusyFeedback(t *testing.T) {
 }
 
 func TestCodexTerminalImageTurns(t *testing.T) {
-	for _, order := range []string{"TAB", "ABT", "A", "T", "AF", "switch", "shell", "exit-codex", "unconfirmed"} {
+	for _, order := range []string{"TAB", "ABT", "A", "T", "AF", "switch", "shell", "exit-codex", "unconfirmed", "paste", "enter"} {
 		t.Run(order, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
 			srv, sent := newFakeIlinkServer(t)
@@ -212,6 +221,8 @@ func TestCodexTerminalImageTurns(t *testing.T) {
 			h.mergeSettings = MergeSettings{IdleDelay: 100 * time.Millisecond, MaxWait: time.Second, MaxMessages: 10, MaxChars: 4000}
 			seq := order
 			switch order {
+			case "paste", "enter":
+				b.timeout, seq = order, "T"
 			case "switch":
 				seq = "ATC"
 			case "shell", "exit-codex", "unconfirmed":
@@ -233,6 +244,16 @@ func TestCodexTerminalImageTurns(t *testing.T) {
 				t.Fatalf("backend received %v", calls)
 			}
 			switch order {
+			case "paste", "enter":
+				wantKeys := 0
+				if order == "enter" {
+					wantKeys = 1
+				}
+				out := sent.snapshot()
+				if len(b.sentKeys) != wantKeys || len(b.payloads) != 1 || len(out) != 1 ||
+					!strings.Contains(out[0], "超时") || !strings.Contains(out[0], "草稿") || strings.Contains(out[0], "[weclaw:") {
+					t.Fatalf("keys=%v prompts=%v replies=%v", b.sentKeys, b.payloads, out)
+				}
 			case "switch", "shell", "AF", "exit-codex", "unconfirmed":
 				if len(b.sentKeys) != 0 || len(b.payloads) != 0 || len(sent.snapshot()) == 0 {
 					t.Fatalf("keys=%v prompts=%v feedback=%v", b.sentKeys, b.payloads, sent.snapshot())
@@ -305,7 +326,7 @@ func TestSwitchWhileTerminalImageDownloads(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("download did not start")
 	}
-	h.HandleMessage(ctx, client, makeWeChatTextMsg(2, owner, "/use 2"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(2, owner, "/UsE 2"))
 	h.HandleMessage(ctx, client, makeWeChatTextMsg(3, owner, "新会话问题"))
 	h.waitForIdle()
 	if !slices.Equal(bridge.sentKeys, []string{"new:enter"}) || !slices.Equal(bridge.payloads, []string{"新会话问题"}) || len(bridge.paths) != 0 {
@@ -364,7 +385,7 @@ func TestRepeatUseDuringCodexInput(t *testing.T) {
 				close(resume)
 				t.Fatal("did not reach " + stage)
 			}
-			for i, cmd := range []string{"/use 3", "/use 3", "/use 3", "/use", "/use 99", "/codex"} {
+			for i, cmd := range []string{"/use 3", "/USE 3", "/Use 3", "/use", "/use 99", "/codex"} {
 				h.HandleMessage(ctx, client, makeWeChatTextMsg(int64(i+3), owner, cmd))
 			}
 			close(resume)
@@ -428,6 +449,97 @@ func makeWeChatTextMsg(id int64, from, text string) ilink.WeixinMessage {
 			Type:     ilink.ItemTypeText,
 			TextItem: &ilink.TextItem{Text: text},
 		}},
+	}
+}
+
+func TestMixedCaseTerminalCommands(t *testing.T) {
+	srv, replies := newFakeIlinkServer(t)
+	defer srv.Close()
+	ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "case@im.bot", BaseURL: srv.URL})
+	b := &imageTermBridge{fakeTermBridge: fakeTermBridge{sessions: []terminal.SessionInfo{
+		{Index: 6, SessionID: "pane", JobName: "codex"},
+	}}}
+	mgr := terminal.NewManager(b, "")
+	if _, err := mgr.UseSession(ctx, client.BotID(), owner, 6); err != nil {
+		t.Fatal(err)
+	}
+	h := newTestHandler()
+	h.SetTerminalManager(mgr)
+	h.mergeSettings = MergeSettings{IdleDelay: time.Millisecond, MaxWait: time.Second, MaxMessages: 10, MaxChars: 4000}
+	var id int64
+	send := func(text string) {
+		id++
+		h.HandleMessage(ctx, client, makeWeChatTextMsg(id, owner, text))
+		h.waitForIdle()
+	}
+	b.draft = "本机未发的草稿"
+	for _, text := range []string{" /Ls ", "/LS", "/lS", "6", "/UsE 6", "/SnAp"} {
+		send(text)
+	}
+	out := strings.Join(replies.snapshot(), "\n")
+	if strings.Count(out, "60 秒") != 3 || strings.Count(out, "当前已是会话 6") != 2 ||
+		!strings.Contains(out, b.draft) || len(b.sentTexts)+len(b.sentKeys) != 0 || b.draft != "本机未发的草稿" {
+		t.Fatalf("replies=%q, writes=%v keys=%v draft=%q", out, b.sentTexts, b.sentKeys, b.draft)
+	}
+	b.draft = ""
+	send("/Ls")
+	send("进度如何？Hello")
+	if !slices.Equal(b.payloads, []string{"进度如何？Hello"}) || !slices.Equal(b.sentKeys, []string{"pane:enter"}) {
+		t.Fatalf("unexpected prompt or duplicate submit: %q %q", b.payloads, b.sentKeys)
+	}
+}
+
+func TestTerminalTimeoutAfterBridgeReceivedInput(t *testing.T) {
+	var writes, snaps atomic.Int32
+	pane := terminal.SessionInfo{Index: 6, SessionID: "original", JobName: "codex"}
+	bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /sessions/new":
+			json.NewEncoder(w).Encode(map[string]any{"session": pane})
+		case "GET /sessions":
+			json.NewEncoder(w).Encode(map[string]any{"sessions": []terminal.SessionInfo{pane}})
+		case "POST /sessions/send":
+			var payload struct {
+				ID     string `json:"session_id"`
+				Text   string
+				Submit bool
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.ID != pane.SessionID || payload.Text != "/Native" || !payload.Submit {
+				t.Errorf("unexpected payload: %+v, %v", payload, err)
+			}
+			writes.Add(1)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+				t.Error("client did not time out")
+			}
+		case "GET /sessions/snap":
+			snaps.Add(1)
+			json.NewEncoder(w).Encode(map[string]string{"text": "› /Native\n\n ⚠ 1 warning · f2 to view"})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer bridge.Close()
+	srv, replies := newFakeIlinkServer(t)
+	defer srv.Close()
+	ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "timeout@im.bot", BaseURL: srv.URL})
+	mgr := terminal.NewManager(terminal.NewStaticBridgeClientWithHTTP(bridge.URL, "test", &http.Client{Timeout: 250 * time.Millisecond}), "")
+	if _, err := mgr.NewWindow(ctx, client.BotID(), owner, ""); err != nil {
+		t.Fatal(err)
+	}
+	h := newTestHandler()
+	h.SetTerminalManager(mgr)
+	for i, text := range []string{"/Ls", "/Native", "/LS"} {
+		h.HandleMessage(ctx, client, makeWeChatTextMsg(int64(i+1), owner, text))
+		h.waitForIdle()
+	}
+	out := replies.snapshot()
+	if writes.Load() != 1 || snaps.Load() != 1 || len(out) != 3 || !strings.Contains(out[0], "60 秒") || !strings.Contains(out[2], "60 秒") ||
+		!strings.Contains(out[1], "超时") || !strings.Contains(out[1], "草稿") || strings.Contains(out[1], "/Native") || strings.Contains(out[1], "失败") {
+		t.Fatalf("writes=%d snaps=%d replies=%q", writes.Load(), snaps.Load(), out)
 	}
 }
 
@@ -920,13 +1032,13 @@ func TestOwnerTerminalFlowAndNonOwnerIsolation(t *testing.T) {
 
 	// 1. Non-owner /new still resets non-owner's chat session and never hits terminal.
 	h.HandleMessage(ctx, client, makeWeChatTextMsg(1, nonOwnerID, "/new"))
-	h.HandleMessage(ctx, client, makeWeChatTextMsg(2, nonOwnerID, "/ls"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(2, nonOwnerID, "/Ls"))
 	h.waitForIdle()
 	if len(bridge.sentTexts) != 0 || mgr.InTerminalMode("bot-1@im.bot", nonOwnerID) {
 		t.Fatalf("non-owner must never touch terminal bridge")
 	}
-	if calls := sharedAgent.callsSnapshot(); len(calls) != 1 || calls[0] != "/ls" {
-		t.Fatalf("expected non-owner /ls to route to shared agent as chat text, got %v", calls)
+	if calls := sharedAgent.callsSnapshot(); len(calls) != 1 || calls[0] != "/Ls" {
+		t.Fatalf("expected non-owner /Ls to route to shared agent as chat text, got %v", calls)
 	}
 
 	// 2. Owner chat-mode /codex keeps existing chat switch behavior.
@@ -937,44 +1049,43 @@ func TestOwnerTerminalFlowAndNonOwnerIsolation(t *testing.T) {
 	}
 
 	// 3. Owner /new opens window & enters terminal mode.
-	h.HandleMessage(ctx, client, makeWeChatTextMsg(4, ownerID, "/new /tmp"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(4, ownerID, "/NeW /tmp/Mixed Case"))
 	h.waitForIdle()
-	if !mgr.InTerminalMode("bot-1@im.bot", ownerID) {
-		t.Fatal("owner should be in terminal mode after /new")
+	if !mgr.InTerminalMode("bot-1@im.bot", ownerID) || bridge.sessions[2].Path != "/tmp/Mixed Case" {
+		t.Fatal("/NeW must bind the new window and preserve the directory")
 	}
 
 	// 4. Case-insensitive exact /Codex and /Agy launch in bound session;
 	// "/codex hello" passes through literally.
 	h.HandleMessage(ctx, client, makeWeChatTextMsg(5, ownerID, "/Codex"))
-	h.HandleMessage(ctx, client, makeWeChatTextMsg(6, ownerID, "/codex hello"))
-	h.HandleMessage(ctx, client, makeWeChatTextMsg(7, ownerID, "//new"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(6, ownerID, "/CoDex Hello"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(7, ownerID, "//Ls"))
 	h.HandleMessage(ctx, client, makeWeChatTextMsg(15, ownerID, "/Agy"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(16, ownerID, "/Users/Dev/MyTool Run"))
 	h.waitForIdle()
-	if len(bridge.sentTexts) < 4 {
-		t.Fatalf("expected 4 terminal sends, got %v", bridge.sentTexts)
-	}
-	if bridge.sentTexts[0] != "s3:codex" || bridge.sentTexts[1] != "s3:/codex hello" || bridge.sentTexts[2] != "s3:/new" || bridge.sentTexts[3] != "s3:agy" {
+	if !slices.Equal(bridge.sentTexts, []string{"s3:codex", "s3:/CoDex Hello", "s3:/Ls", "s3:agy", "s3:/Users/Dev/MyTool Run"}) {
 		t.Fatalf("unexpected sentTexts: %v", bridge.sentTexts)
 	}
+	bridge.sentTexts = nil
 
 	// 5. High-risk command in shell session pauses and requires literal "确认".
 	h.HandleMessage(ctx, client, makeWeChatTextMsg(8, ownerID, "/use 1"))
 	h.HandleMessage(ctx, client, makeWeChatTextMsg(9, ownerID, "rm -rf build"))
 	h.waitForIdle()
-	if len(bridge.sentTexts) != 4 {
+	if len(bridge.sentTexts) != 0 {
 		t.Fatalf("dangerous command should pause before SendText, got %v", bridge.sentTexts)
 	}
 	h.HandleMessage(ctx, client, makeWeChatTextMsg(10, ownerID, "确认"))
 	h.waitForIdle()
-	if len(bridge.sentTexts) != 5 || bridge.sentTexts[4] != "s1:rm -rf build" {
+	if !slices.Equal(bridge.sentTexts, []string{"s1:rm -rf build"}) {
 		t.Fatalf("expected confirmed execution, got %v", bridge.sentTexts)
 	}
 
 	// 6. /snap, /key esc, /exit, and /clear in chat mode.
 	h.HandleMessage(ctx, client, makeWeChatTextMsg(11, ownerID, "/snap"))
-	h.HandleMessage(ctx, client, makeWeChatTextMsg(12, ownerID, "/key esc"))
-	h.HandleMessage(ctx, client, makeWeChatTextMsg(13, ownerID, "/exit"))
-	h.HandleMessage(ctx, client, makeWeChatTextMsg(14, ownerID, "/clear"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(12, ownerID, "/KEY Esc"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(13, ownerID, "/ExIt"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(14, ownerID, "/CLEAR"))
 	h.waitForIdle()
 
 	if mgr.InTerminalMode("bot-1@im.bot", ownerID) {

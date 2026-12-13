@@ -511,10 +511,11 @@ func (m *Manager) LaunchCLI(ctx context.Context, botID, userID, name string) (al
 	}
 	m.codexUI.Lock()
 	defer m.codexUI.Unlock()
-	id, ok := m.CurrentSessionID(botID, userID)
-	if !ok {
+	b := m.currentBinding(botID, userID)
+	if !config.IsOwner(userID) || b == nil {
 		return false, errCodexBinding
 	}
+	id := b.SessionID
 	job, err := m.BoundJob(ctx, botID, userID, id)
 	if err != nil {
 		return false, err
@@ -526,7 +527,7 @@ func (m *Manager) LaunchCLI(ctx context.Context, botID, userID, name string) (al
 		return false, fmt.Errorf("请先绑定显示 shell 提示符的终端，再启动 %s。", name)
 	}
 	if _, err = m.bridge.SendText(ctx, id, name, true); err != nil {
-		return false, err
+		return false, m.writeError(ctx, b, err)
 	}
 	m.touch(botID, userID)
 	log.Printf("[terminal] audit event=launch_cli session=%s program=%s", id, name)
@@ -587,7 +588,7 @@ func (m *Manager) SendInput(ctx context.Context, botID, userID, text string, che
 
 	res, err := m.bridge.SendText(ctx, sessionID, text, true)
 	if err != nil {
-		return SendCommandResult{}, err
+		return SendCommandResult{}, m.writeError(ctx, b, fmt.Errorf("发送到终端失败：%w", err))
 	}
 	log.Printf("[terminal] audit event=send_input bot=%s user=%s session=%s job=%q text=%q", botID, userID, sessionID, res.JobName, truncateAudit(text, 120))
 	return SendCommandResult{Sent: true, JobName: res.JobName}, nil
@@ -622,7 +623,7 @@ func (m *Manager) ResolveConfirm(ctx context.Context, botID, userID, reply strin
 		return false, fmt.Sprintf("已取消执行：%s", pending.Command), nil
 	}
 	if _, err := m.bridge.SendText(ctx, pending.SessionID, pending.Command, true); err != nil {
-		return false, "", err
+		return false, "", m.writeError(ctx, b, fmt.Errorf("确认处理失败：%w", err))
 	}
 	log.Printf("[terminal] audit event=danger_confirmed bot=%s user=%s session=%s cmd=%q", botID, userID, pending.SessionID, pending.Command)
 	return true, fmt.Sprintf("已确认执行：%s", pending.Command), nil
@@ -637,13 +638,14 @@ func (m *Manager) SendKey(ctx context.Context, botID, userID, rawKey string) (st
 	if !ok {
 		return "", fmt.Errorf("不支持的按键 %q，支持：esc、enter、ctrl-c、up、down、tab", rawKey)
 	}
-	sid, ok := m.CurrentSessionID(botID, userID)
-	if !ok {
+	b := m.currentBinding(botID, userID)
+	if b == nil {
 		return "", fmt.Errorf("当前未绑定终端会话")
 	}
+	sid := b.SessionID
 	m.touch(botID, userID)
 	if err := m.bridge.SendKey(ctx, sid, key); err != nil {
-		return "", err
+		return "", m.writeError(ctx, b, err)
 	}
 	log.Printf("[terminal] audit event=send_key bot=%s user=%s session=%s key=%s", botID, userID, sid, key)
 	return key, nil

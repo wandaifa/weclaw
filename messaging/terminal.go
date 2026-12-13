@@ -224,14 +224,14 @@ func (h *Handler) handleOwnerTerminal(ctx context.Context, client *ilink.Client,
 
 	botID := client.BotID()
 	userID := msg.FromUserID
-	trimmed := strings.TrimSpace(text)
+	trimmed := commandForMatch(text)
 
 	// Any message while a high-risk command is awaiting confirmation resolves or
 	// cancels that confirmation first (spec: only literal "确认" runs it).
 	if mgr.InTerminalMode(botID, userID) && mgr.HasPendingConfirm(botID, userID) {
 		_, reply, err := mgr.ResolveConfirm(ctx, botID, userID, trimmed)
 		if err != nil {
-			reply = fmt.Sprintf("确认处理失败：%v", err)
+			reply = err.Error()
 		}
 		h.sendTerminalReply(ctx, client, userID, reply, msg.ContextToken, clientID)
 		return true
@@ -328,8 +328,8 @@ func (h *Handler) handleOwnerTerminal(ctx context.Context, client *ilink.Client,
 	}
 
 	// Exact /codex, /claude, or /agy (case-insensitive) launches that CLI in the bound window.
-	if strings.EqualFold(trimmed, "/codex") || strings.EqualFold(trimmed, "/claude") || strings.EqualFold(trimmed, "/agy") {
-		cmdName := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
+	if trimmed == "/codex" || trimmed == "/claude" || trimmed == "/agy" {
+		cmdName := strings.TrimPrefix(trimmed, "/")
 		running, err := mgr.LaunchCLI(ctx, botID, userID, cmdName)
 		if err != nil {
 			h.sendTerminalReply(ctx, client, userID, err.Error(), msg.ContextToken, clientID)
@@ -365,7 +365,7 @@ func (h *Handler) handleOwnerTerminal(ctx context.Context, client *ilink.Client,
 
 	res, err := mgr.SendInput(ctx, botID, userID, payload, true)
 	if err != nil {
-		h.sendTerminalReply(ctx, client, userID, fmt.Sprintf("发送到终端失败：%v", err), msg.ContextToken, clientID)
+		h.sendTerminalReply(ctx, client, userID, err.Error(), msg.ContextToken, clientID)
 		return true
 	}
 	if res.PendingConfirm != nil {

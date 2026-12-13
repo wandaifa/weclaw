@@ -3,6 +3,7 @@ package terminal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -326,6 +327,67 @@ func TestManagerReloadDropsFormerOwnerBinding(t *testing.T) {
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTerminalWriteTimeout(t *testing.T) {
+	owner := config.OwnerUserIDs()[0]
+	for _, tc := range []struct {
+		name, job, screen, want string
+	}{
+		{"draft", "codex", "› 私人草稿\n\n ⚠ 1 warning · f2 to view", "草稿"},
+		{"empty", "codex", "› 上一条消息\n\n› Ask Codex to do anything\n\n ? for shortcuts", "输入框为空"},
+		{"busy", "codex", "Working (esc to interrupt)\n\n› Ask Codex to do anything\n\n ? for shortcuts", "正在处理"},
+		{"unknown", "codex", "其他输出", "无法核实"},
+		{"read failure", "codex", "", "无法核实"},
+		{"shell", "zsh", "› 私人草稿\n\n status", "无法核实"},
+		{"switch", "codex", "› 私人草稿\n\n status", "无法核实"},
+		{"other error", "codex", "", "拒绝连接"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var m *Manager
+			var writes, snaps int
+			hc := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				switch r.URL.Path {
+				case "/sessions":
+					json.NewEncoder(rec).Encode(map[string]any{"sessions": []SessionInfo{{SessionID: "original", JobName: tc.job}}})
+				case "/sessions/send":
+					writes++
+					if tc.name == "other error" {
+						return nil, errors.New("拒绝连接")
+					}
+					return nil, context.DeadlineExceeded
+				case "/sessions/snap":
+					snaps++
+					deadline, ok := r.Context().Deadline()
+					if r.Method != http.MethodGet || r.URL.Query().Get("session_id") != "original" || !ok || time.Until(deadline) > 2*time.Second {
+						t.Fatal("expected a bounded, read-only check of the original pane")
+					}
+					if tc.name == "switch" {
+						m.Exit(testBotID, owner)
+					}
+					if tc.name == "read failure" {
+						return nil, context.DeadlineExceeded
+					}
+					json.NewEncoder(rec).Encode(map[string]string{"text": tc.screen})
+				default:
+					t.Fatalf("unexpected bridge call %s", r.URL.Path)
+				}
+				return rec.Result(), nil
+			})}
+			m = NewManager(NewStaticBridgeClientWithHTTP("http://bridge.local", "test", hc), "")
+			m.bindings[bindingKey(testBotID, owner)] = &Binding{BotID: testBotID, UserID: owner, SessionID: "original", LastActivity: time.Now()}
+			_, err := m.SendInput(context.Background(), testBotID, owner, "/Native", true)
+			wantSnaps := 1
+			if tc.job != "codex" || tc.name == "other error" {
+				wantSnaps = 0
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "私人") ||
+				(tc.name != "other error" && !strings.Contains(err.Error(), "超时")) || writes != 1 || snaps != wantSnaps {
+				t.Fatalf("writes=%d snaps=%d err=%v", writes, snaps, err)
+			}
+		})
+	}
+}
 
 func TestBridgeClientAuthAndEndpoints(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

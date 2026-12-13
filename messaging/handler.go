@@ -732,19 +732,42 @@ var agentAliases = map[string]string{
 	"qw":  "qwen",
 }
 
-// resolveAlias returns the full agent name for an alias, or the original name if no alias matches.
-// Checks custom aliases (from config) first, then built-in aliases.
+// commandForMatch is for routing only. Keep the original text for forwarding,
+// including escaped commands, shell paths and messages sent to an agent.
+func commandForMatch(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || (trimmed[0] != '/' && trimmed[0] != '@') {
+		return trimmed
+	}
+	word, _, _ := strings.Cut(trimmed, " ")
+	for _, c := range word[1:] {
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+			return trimmed
+		}
+	}
+	return strings.ToLower(word) + trimmed[len(word):]
+}
+
+// Exact configured names and aliases take priority over case folding.
 func (h *Handler) resolveAlias(name string) string {
 	h.mu.RLock()
 	custom := h.customAliases
 	h.mu.RUnlock()
-	if custom != nil {
-		if full, ok := custom[name]; ok {
-			return full
-		}
-	}
-	if full, ok := agentAliases[name]; ok {
+	if full, ok := custom[name]; ok {
 		return full
+	}
+	lower := strings.ToLower(name)
+	if name != lower && h.isKnownAgent(name) {
+		return name
+	}
+	if full, ok := custom[lower]; ok {
+		return full
+	}
+	if full, ok := agentAliases[lower]; ok {
+		return full
+	}
+	if name != lower && h.isKnownAgent(lower) {
+		return lower
 	}
 	return name
 }
@@ -888,7 +911,7 @@ func (h *Handler) enqueueChat(key string, job chatJob) (queued, notifyOverload b
 	var selection *useSelection
 	owner := config.IsOwner(job.msg.FromUserID) && job.client != nil
 	ownerControl := owner && extractImage(job.msg) == nil
-	cmd := strings.TrimSpace(job.text)
+	cmd := commandForMatch(job.text)
 	mgr := h.terminalManager()
 	if owner && mgr != nil {
 		list := queue.terminalList
@@ -1351,6 +1374,7 @@ func (h *Handler) handleMessageBatch(ctx context.Context, client *ilink.Client, 
 	}
 
 	// Built-in commands (no typing needed)
+	trimmed = commandForMatch(text)
 	if trimmed == "/info" {
 		reply := h.buildStatus(msg.FromUserID, owner)
 		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
@@ -1369,7 +1393,7 @@ func (h *Handler) handleMessageBatch(ctx context.Context, client *ilink.Client, 
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 		}
 		return
-	} else if owner && strings.HasPrefix(trimmed, "/cwd") {
+	} else if owner && (trimmed == "/cwd" || strings.HasPrefix(trimmed, "/cwd ")) {
 		reply := h.handleCwd(trimmed, msg.FromUserID)
 		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)

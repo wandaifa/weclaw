@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -256,6 +257,34 @@ func TestParseCommand_CustomAlias(t *testing.T) {
 	}
 	if msg != "hello" {
 		t.Errorf("expected 'hello', got %q", msg)
+	}
+}
+
+func TestMixedCaseChatCommands(t *testing.T) {
+	srv, replies := newFakeIlinkServer(t)
+	defer srv.Close()
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "case@im.bot", BaseURL: srv.URL})
+	h := newTestHandler()
+	personal, shared := &recordingAgent{}, newSharedTestAgent(t)
+	h.SetDefaultAgent("codex", personal)
+	h.agents["codex-shared"] = shared
+	h.SetAllowNonOwnerAgentSwitch(true)
+	owner, other := config.OwnerUserIDs()[0], "other@im.wechat"
+	for i, msg := range []struct{ user, text string }{
+		{other, "/HELP"}, {other, "/InFo"}, {other, "/CoDeX KeepCase"}, {other, "@CODEX UserText"},
+		{other, "/CX Private"}, {owner, "/Cx @CoDeX MixedCase"}, {owner, "/Unknown Text"},
+	} {
+		h.HandleMessage(context.Background(), client, newTestMessage(msg.user, msg.text, int64(i+1)))
+		h.waitForIdle()
+	}
+	if out := replies.snapshot(); len(out) < 2 || !strings.Contains(out[0], "/help") || strings.Contains(out[0], "/ls") || !strings.Contains(out[1], "权限") {
+		t.Fatalf("unexpected shared help or status: %q", out)
+	}
+	if got := shared.callsSnapshot(); !slices.Equal(got, []string{"KeepCase", "UserText", "/CX Private"}) {
+		t.Fatalf("wrong shared route: %q", got)
+	}
+	if got := personal.callsSnapshot(); !slices.Equal(got, []string{"MixedCase", "/Unknown Text"}) {
+		t.Fatalf("wrong owner route: %q", got)
 	}
 }
 

@@ -148,7 +148,7 @@ func (m *Manager) SendCodexTurnAt(ctx context.Context, botID, userID, id, text s
 			return err
 		}
 		if _, err := m.bridge.SendText(ctx, id, "\x1b[200~"+path+"\x1b[201~", false); err != nil {
-			return err
+			return m.writeError(ctx, b, err)
 		}
 		labels = append(labels, fmt.Sprintf("[Image #%d]", i+1))
 		draft = strings.Join(labels, " ")
@@ -163,7 +163,7 @@ func (m *Manager) SendCodexTurnAt(ctx context.Context, botID, userID, id, text s
 	// one-time suffix together with the native Codex thread and turn IDs.
 	text += "\n" + requestPrefix + requestID + "]"
 	if _, err := m.bridge.SendText(ctx, id, text, false); err != nil {
-		return err
+		return m.writeError(ctx, b, err)
 	}
 	if err := m.waitCodexDraft(ctx, id, func(s string) bool {
 		return s != "" && s != draft && (len(labels) == 0 || strings.HasPrefix(s, draft+" "))
@@ -178,7 +178,7 @@ func (m *Manager) SendCodexTurnAt(ctx context.Context, botID, userID, id, text s
 	}
 	if err := m.bridge.SendKey(ctx, id, "enter"); err != nil {
 		m.discardCodexReply(botID, userID, requestID)
-		return fmt.Errorf("无法确认本轮是否已提交，请先检查原窗口：%w", err)
+		return m.writeError(ctx, b, fmt.Errorf("无法确认本轮是否已提交，请先检查原窗口：%w", err))
 	}
 	m.touch(botID, userID)
 	log.Printf("[terminal] Codex input submitted time_ms=%d request=%.8s", time.Now().UnixMilli(), requestID)
