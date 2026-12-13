@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,6 +43,7 @@ type Manager struct {
 	now            func() time.Time
 	bindings       map[string]*Binding       // key: botID + "\x00" + userID
 	listed         map[string]map[int]string // indices last shown by /ls
+	idleExits      map[string]*Binding       // never eligible for terminal routing or callbacks
 }
 
 // DefaultStatePath returns ~/.weclaw/terminal_state.json.
@@ -63,6 +65,7 @@ func NewManager(bridge Bridge, statePath string) *Manager {
 		now:            time.Now,
 		bindings:       make(map[string]*Binding),
 		listed:         make(map[string]map[int]string),
+		idleExits:      make(map[string]*Binding),
 	}
 	m.load()
 	return m
@@ -86,8 +89,13 @@ func (m *Manager) load() {
 		return
 	}
 	for k, b := range saved {
-		if b != nil && config.IsOwner(b.UserID) && b.SessionID != "" {
+		if b == nil || !config.IsOwner(b.UserID) || k != bindingKey(b.BotID, b.UserID) {
+			continue
+		}
+		if b.SessionID != "" {
 			m.bindings[k] = b
+		} else if b.IdleSessionID != "" {
+			m.idleExits[k] = b
 		}
 	}
 }
@@ -100,7 +108,9 @@ func (m *Manager) saveLocked() error {
 		log.Printf("[terminal] create state dir failed: %v", err)
 		return err
 	}
-	data, err := json.MarshalIndent(m.bindings, "", "  ")
+	saved := maps.Clone(m.idleExits)
+	maps.Copy(saved, m.bindings)
+	data, err := json.MarshalIndent(saved, "", "  ")
 	if err != nil {
 		log.Printf("[terminal] marshal state failed: %v", err)
 		return err
@@ -124,6 +134,9 @@ func (m *Manager) expireStaleLocked(key string) bool {
 	}
 	if m.idleTimeout > 0 && m.now().Sub(b.LastActivity) > m.idleTimeout {
 		log.Printf("[terminal] audit event=idle_exit bot=%s user=%s session=%s", b.BotID, b.UserID, b.SessionID)
+		m.idleExits[key] = &Binding{
+			BotID: b.BotID, UserID: b.UserID, IdleSessionID: b.SessionID, LastIndex: b.LastIndex,
+		}
 		delete(m.bindings, key)
 		m.saveLocked()
 		return true
@@ -164,20 +177,53 @@ func (m *Manager) HasPendingConfirm(botID, userID string) bool {
 
 // CurrentSessionID returns the currently bound iTerm2 session ID for an owner.
 func (m *Manager) CurrentSessionID(botID, userID string) (string, bool) {
+	id, _ := m.MessageRoute(botID, userID)
+	return id, id != ""
+}
+
+// MessageRoute reports whether an incoming message should skip the merge
+// delay. Looking up a route must not consume the one-time idle notice.
+func (m *Manager) MessageRoute(botID, userID string) (sessionID string, idleNotice bool) {
 	if !config.IsOwner(userID) {
 		return "", false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := bindingKey(botID, userID)
-	if m.expireStaleLocked(key) {
-		return "", false
+	m.expireStaleLocked(key)
+	if b := m.bindings[key]; b != nil {
+		return b.SessionID, false
 	}
-	b := m.bindings[key]
-	if b == nil {
-		return "", false
+	exit := m.idleExits[key]
+	return "", exit != nil && !exit.IdleNotified
+}
+
+// TakeIdleExit consumes a notice for this conversation only. Zero means
+// there is no known window number, so the caller should suggest /ls.
+func (m *Manager) TakeIdleExit(botID, userID string) (int, bool) {
+	if !config.IsOwner(userID) {
+		return 0, false
 	}
-	return b.SessionID, true
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := bindingKey(botID, userID)
+	m.expireStaleLocked(key)
+	exit := m.idleExits[key]
+	if exit == nil || exit.IdleNotified {
+		return 0, false
+	}
+	if shown := m.listed[key]; shown != nil {
+		exit.LastIndex = 0
+		for index, id := range shown {
+			if id == exit.IdleSessionID {
+				exit.LastIndex = index
+				break
+			}
+		}
+	}
+	exit.IdleNotified = true
+	m.saveLocked()
+	return exit.LastIndex, true
 }
 
 // LookupBoundOwner resolves which (botID, userID) owns an active binding for
@@ -213,10 +259,13 @@ func (m *Manager) NewWindow(ctx context.Context, botID, userID, cwd string) (Ses
 	defer m.codexUI.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.bindings[bindingKey(botID, userID)] = &Binding{
+	key := bindingKey(botID, userID)
+	delete(m.idleExits, key)
+	m.bindings[key] = &Binding{
 		BotID:        botID,
 		UserID:       userID,
 		SessionID:    sess.SessionID,
+		LastIndex:    sess.Index,
 		Label:        sess.Name,
 		LastActivity: m.now(),
 	}
@@ -262,8 +311,13 @@ func (m *Manager) ResolveSelection(ctx context.Context, botID, userID string, in
 	for _, target := range sessions {
 		if target.Index == index && target.SessionID != "" {
 			m.mu.Lock()
-			shown := m.listed[bindingKey(botID, userID)]
+			key := bindingKey(botID, userID)
+			m.expireStaleLocked(key)
+			shown := m.listed[key]
 			stale := shown != nil && shown[index] != target.SessionID
+			if exit := m.idleExits[key]; shown == nil && exit != nil && exit.LastIndex == index && exit.IdleSessionID != target.SessionID {
+				stale = true
+			}
 			m.mu.Unlock()
 			if stale {
 				return SessionInfo{}, fmt.Errorf("终端列表已变化，请先发 /ls 刷新编号")
@@ -302,6 +356,7 @@ func (m *Manager) UseSelectedSession(ctx context.Context, botID, userID string, 
 		BotID:        botID,
 		UserID:       userID,
 		SessionID:    target.SessionID,
+		LastIndex:    target.Index,
 		Label:        target.Name,
 		LastActivity: m.now(),
 	}
@@ -311,9 +366,12 @@ func (m *Manager) UseSelectedSession(ctx context.Context, botID, userID string, 
 	previous := m.bindings[key]
 	pending, submitted := codexReplyState(previous, m.now())
 	var lastActivity time.Time
+	var lastIndex int
 	if previous != nil && previous.SessionID == target.SessionID {
 		lastActivity = previous.LastActivity
+		lastIndex = previous.LastIndex
 		previous.LastActivity = m.now()
+		previous.LastIndex = target.Index
 		target.AlreadyBound = true
 		target.CodexThread = previous.CodexThread
 		target.AwaitingReply = submitted
@@ -336,8 +394,11 @@ func (m *Manager) UseSelectedSession(ctx context.Context, botID, userID string, 
 			m.bindings[key] = previous
 			if target.AlreadyBound {
 				previous.LastActivity = lastActivity
+				previous.LastIndex = lastIndex
 			}
 		}
+	} else {
+		delete(m.idleExits, key)
 	}
 	m.mu.Unlock()
 	if err != nil {
@@ -395,6 +456,11 @@ func (m *Manager) CloseSession(ctx context.Context, botID, userID string, index 
 			delete(m.bindings, k)
 		}
 	}
+	for k, exit := range m.idleExits {
+		if exit.IdleSessionID == target.SessionID {
+			delete(m.idleExits, k)
+		}
+	}
 	m.saveLocked()
 	m.mu.Unlock()
 	log.Printf("[terminal] audit event=close_session bot=%s user=%s index=%d session=%s", botID, userID, index, target.SessionID)
@@ -418,6 +484,10 @@ func (m *Manager) ExitWithStatus(botID, userID string) (bool, bool) {
 	key := bindingKey(botID, userID)
 	b := m.bindings[key]
 	if b == nil {
+		if m.idleExits[key] != nil {
+			delete(m.idleExits, key)
+			m.saveLocked()
+		}
 		return false, false
 	}
 	log.Printf("[terminal] audit event=exit_mode bot=%s user=%s session=%s", botID, userID, b.SessionID)

@@ -179,7 +179,8 @@ type chatQueue struct {
 	waitNoticeDone   chan struct{}
 	currentContext   context.Context
 	terminalEpoch    uint64
-	plannedPane      string // last admitted /use, in arrival order until the queue drains
+	plannedPane      string        // last admitted selection, in arrival order until the queue drains
+	terminalList     *terminalList // protected by admit, scoped to this bot and owner
 	cancelTerminal   context.CancelCauseFunc
 }
 
@@ -885,14 +886,17 @@ func (h *Handler) enqueueChat(key string, job chatJob) (queued, notifyOverload b
 	queue.admit.Lock()
 	defer queue.admit.Unlock()
 	var selection *useSelection
-	ownerControl := config.IsOwner(job.msg.FromUserID) && job.client != nil && extractImage(job.msg) == nil
+	owner := config.IsOwner(job.msg.FromUserID) && job.client != nil
+	ownerControl := owner && extractImage(job.msg) == nil
 	cmd := strings.TrimSpace(job.text)
 	mgr := h.terminalManager()
-	if ownerControl && mgr != nil && (cmd == "/use" || strings.HasPrefix(cmd, "/use ")) {
-		job.passDuringMerge = true
-		if index, valid := useIndex(cmd); valid && !mgr.HasPendingConfirm(job.client.BotID(), job.msg.FromUserID) {
-			target, err := mgr.ResolveSelection(job.ctx, job.client.BotID(), job.msg.FromUserID, index)
-			selection = &useSelection{target.SessionID, err}
+	if owner && mgr != nil {
+		list := queue.terminalList
+		queue.terminalList = nil
+		if ownerControl {
+			selection = h.prepareTerminalSelection(&job, queue, mgr, list, cmd)
+		}
+		if selection != nil {
 			job.ctx = context.WithValue(job.ctx, useSelectionKey{}, *selection)
 		}
 	}
@@ -1023,7 +1027,11 @@ func (h *Handler) processQueuedMessage(queue *chatQueue, job chatJob) {
 	var sessionID string
 	var routeErr error
 	if mgr := h.terminalManager(); mgr != nil {
-		sessionID, _ = mgr.CurrentSessionID(job.client.BotID(), job.msg.FromUserID)
+		var idleNotice bool
+		sessionID, idleNotice = mgr.MessageRoute(job.client.BotID(), job.msg.FromUserID)
+		if idleNotice {
+			job.mergeable = false
+		}
 		if sessionID != "" && (job.mergeable || extractImage(job.msg) != nil) {
 			bot, user := job.client.BotID(), job.msg.FromUserID
 			var foreground string
@@ -1264,6 +1272,12 @@ func (h *Handler) handleMessageBatch(ctx context.Context, client *ilink.Client, 
 		if sessionID != "" {
 			h.handleTerminalImages(ctx, client, msg, sourceMsgs, sessionID, text)
 			return
+		}
+		if mgr := h.terminalManager(); mgr != nil {
+			if index, expired := mgr.TakeIdleExit(client.BotID(), msg.FromUserID); expired {
+				h.sendTerminalReply(ctx, client, msg.FromUserID, terminalIdleReply(index, ""), msg.ContextToken, NewClientID())
+				return
+			}
 		}
 		fallbackText, handled := h.handleImagesMessage(ctx, client, msg, images, text, sourceMsgs)
 		if handled {
@@ -2158,7 +2172,7 @@ func buildHelpText(owner bool) string {
 @a @b msg - Broadcast to multiple agents
 /clear - Start a new chat session
 /new [dir] - Open a new iTerm2 window and enter terminal mode
-/ls - List iTerm2 sessions
+/ls - List iTerm2 sessions, then reply with a number within 60 seconds
 /use N - Switch to iTerm2 session N
 /close N - Close iTerm2 session N
 /codex /claude /agy - Launch in terminal mode (/codex /claude switch agent in chat mode)

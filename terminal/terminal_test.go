@@ -230,6 +230,59 @@ func TestManagerOwnerOnlyAndLifecycle(t *testing.T) {
 	}
 }
 
+func TestIdleExitScopeAndRestart(t *testing.T) {
+	ctx, owner := t.Context(), config.OwnerUserIDs()[0]
+	bridge := &fakeBridge{sessions: []SessionInfo{{Index: 6, SessionID: "original", JobName: "zsh"}}}
+	path := filepath.Join(t.TempDir(), "state.json")
+	m := NewManager(bridge, path)
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	if _, err := m.UseSession(ctx, testBotID, owner, 6); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(DefaultIdleTimeout)
+	if id, idle := m.MessageRoute(testBotID, owner); id != "original" || idle {
+		t.Fatal("must remain bound at exactly 30 minutes")
+	}
+	now = now.Add(time.Nanosecond)
+	if _, _, ok := m.LookupBoundOwner("original"); ok {
+		t.Fatal("a local callback reached an expired binding")
+	}
+	if _, ok := m.TakeIdleExit(testBotID, testNonOwnerID); ok {
+		t.Fatal("non-owner received an idle notice")
+	}
+	if _, ok := m.TakeIdleExit("other", owner); ok {
+		t.Fatal("idle notice leaked to another conversation")
+	}
+	m = NewManager(bridge, path)
+	if id, idle := m.MessageRoute(testBotID, owner); id != "" || !idle || m.InTerminalMode(testBotID, owner) {
+		t.Fatal("restart should preserve a pending notice without reviving the binding")
+	}
+	if index, ok := m.TakeIdleExit(testBotID, owner); !ok || index != 6 {
+		t.Fatalf("missing previous window number: %d %t", index, ok)
+	}
+	m = NewManager(bridge, path)
+	if _, ok := m.TakeIdleExit(testBotID, owner); ok {
+		t.Fatal("delivered notice was replayed")
+	}
+	bridge.sessions[0].SessionID = "replacement"
+	if _, err := m.UseSession(ctx, testBotID, owner, 6); err == nil || !strings.Contains(err.Error(), "/ls") {
+		t.Fatal("reconnect should not select a different pane under the old number")
+	}
+	if _, _, err := m.ListSessions(ctx, testBotID, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.UseSession(ctx, testBotID, owner, 6); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Exit(testBotID, owner) {
+		t.Fatal("expected active binding after refresh")
+	}
+	if _, ok := NewManager(bridge, path).TakeIdleExit(testBotID, owner); ok {
+		t.Fatal("manual exit must not produce an idle notice")
+	}
+}
+
 func TestManagerReloadDropsFormerOwnerBinding(t *testing.T) {
 	const formerOwnerID = "former-owner@im.wechat"
 	now := time.Now()

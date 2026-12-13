@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/config"
@@ -427,6 +428,460 @@ func makeWeChatTextMsg(id int64, from, text string) ilink.WeixinMessage {
 			Type:     ilink.ItemTypeText,
 			TextItem: &ilink.TextItem{Text: text},
 		}},
+	}
+}
+
+func TestTerminalIdleReplies(t *testing.T) {
+	ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+	for _, cmd := range []string{"/snap", "/key esc", "/exit", "普通消息", "图片", "/ls", "/use 6", "/new"} {
+		t.Run(cmd, func(t *testing.T) {
+			srv, sent := newFakeIlinkServer(t)
+			defer srv.Close()
+			client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "idle@im.bot", BaseURL: srv.URL})
+			bridge := &fakeTermBridge{
+				sessions: []terminal.SessionInfo{{Index: 6, SessionID: "pane", JobName: "zsh"}},
+				newSess:  terminal.SessionInfo{Index: 7, SessionID: "new", JobName: "zsh"},
+				snapText: "actual screen",
+			}
+			path := filepath.Join(t.TempDir(), "term.json")
+			mgr := terminal.NewManager(bridge, path)
+			if _, err := mgr.UseSession(ctx, client.BotID(), owner, 6); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved map[string]terminal.Binding
+			if err := json.Unmarshal(data, &saved); err != nil {
+				t.Fatal(err)
+			}
+			for key, binding := range saved {
+				binding.LastActivity = time.Now().Add(-31 * time.Minute)
+				saved[key] = binding
+			}
+			data, err = json.Marshal(saved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			mgr = terminal.NewManager(bridge, path)
+			h := newTestHandler()
+			h.SetTerminalManager(mgr)
+			backend := &recordingAgent{}
+			h.SetDefaultAgent("codex", backend)
+			msg := makeWeChatTextMsg(1, owner, cmd)
+			if cmd == "图片" {
+				msg.ItemList = []ilink.MessageItem{{Type: ilink.ItemTypeImage, ImageItem: &ilink.ImageItem{}}}
+			}
+			h.HandleMessage(ctx, client, msg)
+			h.waitForIdle()
+			out := sent.snapshot()
+			if len(out) != 1 || len(backend.callsSnapshot()) != 0 || len(bridge.sentTexts)+len(bridge.sentKeys) != 0 {
+				t.Fatalf("expected one local reply, got %q, model calls %q", out, backend.callsSnapshot())
+			}
+			send := func(id int64, text string) {
+				h.HandleMessage(ctx, client, makeWeChatTextMsg(id, owner, text))
+				h.waitForIdle()
+			}
+			switch cmd {
+			case "/ls":
+				if !strings.Contains(out[0], "60 秒") || !strings.Contains(out[0], "已因空闲") {
+					t.Fatalf("expected list and notice together: %q", out)
+				}
+				send(2, "6")
+			case "/use 6", "/new":
+				if strings.Contains(out[0], "已因空闲") {
+					t.Fatalf("obsolete notice after rebind: %q", out)
+				}
+			default:
+				if !strings.Contains(out[0], "终端绑定已因空闲超过 30 分钟自动解除") || !strings.Contains(out[0], "/ls") || !strings.Contains(out[0], "/use 6") {
+					t.Fatalf("missing idle or rebind instructions: %q", out)
+				}
+				send(2, "/snap")
+				if more := sent.snapshot(); len(more) != 2 || !strings.Contains(more[1], "未绑定") || strings.Contains(more[1], "已因空闲") {
+					t.Fatalf("expected local unbound reply on retry: %q", more)
+				}
+				send(3, "/use 6")
+			}
+			if !mgr.InTerminalMode(client.BotID(), owner) {
+				t.Fatal("rebind was lost")
+			}
+			send(4, "/snap")
+			out = sent.snapshot()
+			if !strings.Contains(out[len(out)-2], "空闲超过 30 分钟自动解除绑定") ||
+				!strings.Contains(out[len(out)-1], "actual screen") || strings.Contains(out[len(out)-1], "30 分钟") || len(backend.callsSnapshot()) != 0 {
+				t.Fatalf("binding hint or snapshot incorrect: %q", out)
+			}
+		})
+	}
+}
+
+func TestTerminalNumberChoice(t *testing.T) {
+	srv, replies := newFakeIlinkServer(t)
+	defer srv.Close()
+	ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "menu@im.bot", BaseURL: srv.URL})
+	bridge := &fakeTermBridge{sessions: []terminal.SessionInfo{
+		{Index: 1, SessionID: "one", JobName: "zsh"},
+		{Index: 2, SessionID: "two", JobName: "zsh"},
+		{Index: 12, SessionID: "twelve", JobName: "zsh"},
+	}}
+	mgr := terminal.NewManager(bridge, "")
+	h := newTestHandler()
+	h.SetTerminalManager(mgr)
+	backend := &recordingAgent{}
+	h.SetDefaultAgent("codex", backend)
+	var id int64
+	send := func(texts ...string) {
+		for _, text := range texts {
+			id++
+			h.HandleMessage(ctx, client, makeWeChatTextMsg(id, owner, text))
+		}
+		h.waitForIdle()
+	}
+	check := func(want string, inputs ...string) {
+		t.Helper()
+		pane, _ := mgr.CurrentSessionID(client.BotID(), owner)
+		if pane != want || !slices.Equal(bridge.sentTexts, inputs) || len(backend.callsSnapshot()) != 0 {
+			t.Fatalf("pane=%q terminal=%v agent=%v", pane, bridge.sentTexts, backend.callsSnapshot())
+		}
+		bridge.sentTexts = nil
+	}
+	send("/ls")
+	send(" 2 ", "下一条")
+	check("two", "two:下一条")
+	if out := replies.snapshot(); len(out) != 2 || !strings.Contains(out[0], "60 秒") || !strings.Contains(out[0], "/use") || !strings.Contains(out[1], "已切换到会话 2") {
+		t.Fatalf("list and switch replies: %v", out)
+	}
+	send("1")
+	check("two", "two:1")
+	send("/ls")
+	send("0", "99", strings.Repeat("9", 45), "12")
+	check("twelve")
+	if out := strings.Join(replies.snapshot(), "\n"); strings.Count(out, "编号无效") != 3 {
+		t.Fatalf("invalid choices must allow retries: %s", out)
+	}
+	send("/ls")
+	send("12", "2")
+	check("twelve", "twelve:2")
+	if !strings.Contains(strings.Join(replies.snapshot(), "\n"), "当前已是会话 12") {
+		t.Fatal("same-pane selection must reuse /use")
+	}
+	send("/ls")
+	send("/use 1", "2")
+	check("one", "one:2")
+	send("/ls")
+	send("2 件", "2")
+	check("one", "one:2 件", "one:2")
+	send("/ls")
+	bridge.sessions[1].SessionID = "other"
+	send("2")
+	check("one")
+	if out := replies.snapshot(); !strings.Contains(out[len(out)-1], "/ls") {
+		t.Fatal("missing refresh hint after renumbering")
+	}
+	send("/ls")
+	send("2")
+	check("other")
+}
+
+func TestTerminalNumberChoiceIsolation(t *testing.T) {
+	srv, _ := newFakeIlinkServer(t)
+	defer srv.Close()
+	ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+	a := ilink.NewClient(&ilink.Credentials{ILinkBotID: "a@im.bot", BaseURL: srv.URL})
+	b := ilink.NewClient(&ilink.Credentials{ILinkBotID: "b@im.bot", BaseURL: srv.URL})
+	bridge := &fakeTermBridge{sessions: []terminal.SessionInfo{{Index: 2, SessionID: "two", JobName: "zsh"}}}
+	mgr := terminal.NewManager(bridge, "")
+	h := newTestHandler()
+	h.SetTerminalManager(mgr)
+	ownerAgent, shared := &recordingAgent{}, newSharedTestAgent(t)
+	h.SetDefaultAgent("codex", ownerAgent)
+	h.agents["codex-shared"] = shared
+	h.HandleMessage(ctx, a, makeWeChatTextMsg(1, owner, "/ls"))
+	h.waitForIdle()
+	h.HandleMessage(ctx, a, makeWeChatTextMsg(2, "other@im.wechat", "2"))
+	h.HandleMessage(ctx, b, makeWeChatTextMsg(3, owner, "2"))
+	h.waitForIdle()
+	h.HandleMessage(ctx, a, makeWeChatTextMsg(4, owner, "2"))
+	h.waitForIdle()
+	if !mgr.InTerminalMode(a.BotID(), owner) || mgr.InTerminalMode(b.BotID(), owner) ||
+		!slices.Equal(shared.callsSnapshot(), []string{"2"}) || !slices.Equal(ownerAgent.callsSnapshot(), []string{"2"}) {
+		t.Fatalf("selection crossed chat boundary: owner=%v shared=%v", ownerAgent.callsSnapshot(), shared.callsSnapshot())
+	}
+}
+
+func TestTerminalNumberChoiceBoundaries(t *testing.T) {
+	owner := config.OwnerUserIDs()[0]
+	at := time.Now()
+	list := &terminalList{sentAt: at, panes: map[int]string{2: "two"}}
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+		want bool
+	}{
+		{"before list", -time.Second, false},
+		{"last instant", time.Minute - 1, true},
+		{"expired", time.Minute, false},
+		{"null reference", 0, true},
+		{"quoted", 0, false},
+		{"voice", 0, false},
+		{"image", 0, false},
+		{"signed", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := makeWeChatTextMsg(1, owner, "2")
+			switch tc.name {
+			case "null reference":
+				msg.ItemList[0].RefMsg = json.RawMessage("null")
+			case "quoted":
+				msg.ItemList[0].RefMsg = json.RawMessage(`{"svr_id":"1"}`)
+			case "voice":
+				msg.ItemList[0] = ilink.MessageItem{Type: ilink.ItemTypeVoice, VoiceItem: &ilink.VoiceItem{Text: "2"}}
+			case "image":
+				msg.ItemList = append(msg.ItemList, ilink.MessageItem{Type: ilink.ItemTypeImage, ImageItem: &ilink.ImageItem{}})
+			case "signed":
+				msg.ItemList[0].TextItem.Text = "+2"
+			}
+			job := chatJob{ctx: withProcessingReceivedAt(context.Background(), at.Add(tc.age)), msg: msg}
+			text := strings.TrimSpace(extractText(msg))
+			if text == "" {
+				text = extractVoiceText(msg)
+			}
+			if picked := list.accepts(&job, text); picked != tc.want {
+				t.Fatalf("accepted=%v, want %v", picked, tc.want)
+			}
+		})
+	}
+}
+
+func TestTerminalNumberChoiceRequiresDeliveredList(t *testing.T) {
+	ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+	for _, mode := range []string{"empty", "send failure"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if mode == "send failure" {
+					fmt.Fprint(w, `{"ret":-1}`)
+					return
+				}
+				fmt.Fprint(w, `{"ret":0}`)
+			}))
+			defer srv.Close()
+			client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "delivery@im.bot", BaseURL: srv.URL})
+			bridge := &fakeTermBridge{}
+			if mode == "send failure" {
+				bridge.sessions = []terminal.SessionInfo{{Index: 2, SessionID: "two", JobName: "zsh"}}
+			}
+			h := newTestHandler()
+			h.SetTerminalManager(terminal.NewManager(bridge, ""))
+			key := chatKey(client, owner)
+			queue := &chatQueue{terminalList: &terminalList{sentAt: time.Now(), panes: map[int]string{2: "old"}}}
+			h.chatQueues.Store(key, queue)
+			h.HandleMessage(ctx, client, makeWeChatTextMsg(1, owner, "/ls"))
+			h.waitForIdle()
+			if queue.terminalList != nil {
+				t.Fatal("empty or undelivered list still accepts numbers")
+			}
+		})
+	}
+}
+
+func TestTerminalNumberChoiceBeforeCodexPrompt(t *testing.T) {
+	t.Run("reselect", func(t *testing.T) { testQueuedNumberChoice(t, "/use 2", "new") })
+	t.Run("switch back", func(t *testing.T) { testQueuedNumberChoice(t, "/use 1", "old") })
+}
+
+func testQueuedNumberChoice(t *testing.T, lastCommand, wantPane string) {
+	srv, _ := newFakeIlinkServer(t)
+	defer srv.Close()
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "codex@im.bot", BaseURL: srv.URL})
+	ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+	b := &imageTermBridge{fakeTermBridge: fakeTermBridge{sessions: []terminal.SessionInfo{
+		{Index: 1, SessionID: "old", JobName: "codex"}, {Index: 2, SessionID: "new", JobName: "codex"},
+	}}}
+	mgr := terminal.NewManager(b, "")
+	if _, err := mgr.UseSession(ctx, client.BotID(), owner, 1); err != nil {
+		t.Fatal(err)
+	}
+	h := newTestHandler()
+	h.SetTerminalManager(mgr)
+	h.mergeSettings = MergeSettings{IdleDelay: 10 * time.Millisecond, MaxWait: time.Second, MaxMessages: 10, MaxChars: 4000}
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(1, owner, "/ls"))
+	h.waitForIdle()
+	// Hold the worker so all three messages are admitted before binding changes.
+	proceed := make(chan struct{})
+	h.enqueueChat(chatKey(client, owner), chatJob{run: func() { <-proceed }})
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(2, owner, "2"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(3, owner, "新问题"))
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(4, owner, lastCommand))
+	close(proceed)
+	h.waitForIdle()
+	if pane, _ := mgr.CurrentSessionID(client.BotID(), owner); pane != wantPane {
+		t.Fatalf("pane=%q, want %q", pane, wantPane)
+	}
+	if wantPane == "old" {
+		if len(b.sentTexts)+len(b.sentKeys) != 0 {
+			t.Fatalf("prompt crossed switch: prompts=%v keys=%v", b.payloads, b.sentKeys)
+		}
+		return
+	}
+	if !slices.Equal(b.payloads, []string{"新问题"}) || !slices.Equal(b.sentKeys, []string{"new:enter"}) {
+		t.Fatalf("prompts=%v keys=%v", b.payloads, b.sentKeys)
+	}
+}
+
+func TestTerminalNumberChoicePrecedence(t *testing.T) {
+	srv, sent := newFakeIlinkServer(t)
+	defer srv.Close()
+	withTestStore(t)
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "priority@im.bot", BaseURL: srv.URL})
+	ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+	bridge := &fakeTermBridge{sessions: []terminal.SessionInfo{
+		{Index: 1, SessionID: "one", JobName: "zsh"}, {Index: 2, SessionID: "two", JobName: "zsh"},
+	}}
+	mgr := terminal.NewManager(bridge, "")
+	h := newTestHandler()
+	h.SetTerminalManager(mgr)
+	var id int64
+	send := func(text string) {
+		id++
+		h.HandleMessage(ctx, client, makeWeChatTextMsg(id, owner, text))
+		h.waitForIdle()
+	}
+	send("/use 2")
+	send("/ls")
+	if err := SendTextReply(ctx, client, owner, continuationNoticePrefix+continuationNoticeInstruction, "ctx", "quota"); err != nil {
+		t.Fatal(err)
+	}
+	send("1")
+	if out := sent.snapshot(); out[len(out)-1] != continuationAcknowledgement {
+		t.Fatal("quota prompt lost priority")
+	}
+	send("1")
+	send("/ls")
+	if res, err := mgr.SendInput(ctx, client.BotID(), owner, "rm -rf build", true); err != nil || res.PendingConfirm == nil {
+		t.Fatal("expected suspended command", err)
+	}
+	send("1")
+	send("1")
+	if pane, _ := mgr.CurrentSessionID(client.BotID(), owner); pane != "two" || mgr.HasPendingConfirm(client.BotID(), owner) ||
+		!slices.Equal(bridge.sentTexts, []string{"two:1", "two:1"}) {
+		t.Fatalf("pending confirmation lost priority: pane=%s sends=%v", pane, bridge.sentTexts)
+	}
+	send("/ls")
+	send("1")
+	if pane, _ := mgr.CurrentSessionID(client.BotID(), owner); pane != "one" {
+		t.Fatal("1 should select the first pane after a fresh list")
+	}
+}
+
+func TestTerminalSnapAnswerHeadings(t *testing.T) {
+	const screen = "› 解释 ### 标题\n\n  ### 用户输入\n\n• 梁师傅，取屏标题测试。\n\n  ### 功能改动\n\n  • 数字 6、C# 和 #123 保留\n\n  ### 测试结果\n\n   项目      结果\n   缩进      正常\n\n› Ask Codex to do anything"
+	const want = "```\n› 解释 ### 标题\n\n  ### 用户输入\n\n• 梁师傅，取屏标题测试。\n```\n\n" +
+		"**功能改动**\n\n```\n  • 数字 6、C# 和 #123 保留\n```\n\n" +
+		"**测试结果**\n\n```\n   项目      结果\n   缩进      正常\n\n› Ask Codex to do anything\n```"
+	for _, tc := range []struct{ name, input, expected string }{
+		{"TUI answer", screen, want},
+		{"first line", "• ### 测试结果\n\n  通过", "**测试结果**\n\n```\n  通过\n```"},
+		{"other agent", "● 结果\n\n  ###\tTest C#\n\n  ok", "```\n● 结果\n```\n\n**Test C#**\n\n```\n  ok\n```"},
+		{"empty sections", "• ### 一\n\n  ### 二\n\n  内容\n\n  ### 三", "**一**\n\n**二**\n\n```\n  内容\n```\n\n**三**"},
+		{"spacing", "• ### 缩进  \r\n\r\n    a  \r\n\r\n\r\n\tb", "**缩进**\n\n```\n    a  \n\n\n\tb\n```"},
+		{"already bold", "• ### **测试结果**\n\n  ok", "**测试结果**\n\n```\n  ok\n```"},
+		{"literal title", "• ### A * B 和 [示例](url)\n\n  ok", "**A \\* B 和 \\[示例\\]\\(url)**\n\n```\n  ok\n```"},
+		{"shell comments", "#!/bin/sh\n\n  ### 初始化\n\necho ok\n### 注释", ""},
+		{"fenced code", "• 示例\n\n  ```sh\n\n  ### 初始化\n\n  echo ok\n  ```\n\n  ### 结果\n\n  通过", "````\n• 示例\n\n  ```sh\n\n  ### 初始化\n\n  echo ok\n  ```\n````\n\n**结果**\n\n```\n  通过\n```"},
+		{"tilde fence", "• ~~~python\n\n  ### 注释\n\n  print(123)\n  ~~~", ""},
+		{"literal hashes", "• 说明\n\n  # 注释\n\n  ## 保留\n\n  ###\n\n  ###123\n\n  #### 标题\n\n  文中 ### 标记\n\n      ### 缩进代码", ""},
+		{"command output", "• Ran script\n  └ 输出\n  ### 注释\n  echo ok", ""},
+		{"draft", "• 已回答\n\n› 草稿\n\n  ### 输入框内容\n\n  正文", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expected := tc.expected
+			if expected == "" {
+				expected = "```\n" + tc.input + "\n```"
+			}
+			expected += "\n\n/key esc 中断 · /exit 退出终端模式"
+			parts := terminalSnapReplies(tc.input)
+			if len(parts) != 1 || parts[0] != expected || FormatWeChatMarkdown(parts[0]) != expected {
+				t.Fatalf("unexpected screen: %q", parts)
+			}
+		})
+	}
+}
+
+func TestTerminalSnapPacksHeadingsWithBody(t *testing.T) {
+	// The heading would fit at the end of the first message but the table would not.
+	lead := "• " + strings.Repeat("a", terminalSnapLimit-40)
+	const table = "  项目      结果\n  缩进      正常"
+	screen := lead + "\n\n  ### 表格\n\n" + table + "\n\n  ### 备注\n\n  保留"
+	want := []string{
+		"〖1/2〗\n\n```\n" + lead + "\n```",
+		"〖2/2〗\n\n**表格**\n\n```\n" + table + "\n```\n\n**备注**\n\n```\n  保留\n```\n\n/key esc 中断 · /exit 退出终端模式",
+	}
+	var sent []string
+	for _, reply := range terminalSnapReplies(screen) {
+		sent = append(sent, WeChatMarkdownChunks(reply, weChatTextSafetyLimitBytes)...)
+	}
+	if !slices.Equal(sent, want) {
+		t.Fatalf("wanted intact sections in two messages, got %d messages", len(sent))
+	}
+}
+
+func TestTerminalSnapPreservesScreen(t *testing.T) {
+	srv, sent := newFakeIlinkServer(t)
+	defer srv.Close()
+	client := ilink.NewClient(&ilink.Credentials{ILinkBotID: "snap@im.bot", BaseURL: srv.URL})
+	ctx, owner := context.Background(), config.OwnerUserIDs()[0]
+	bridge := &fakeTermBridge{sessions: []terminal.SessionInfo{{Index: 1, SessionID: "one", JobName: "zsh"}}}
+	mgr := terminal.NewManager(bridge, "")
+	if _, err := mgr.UseSession(ctx, client.BotID(), owner, 1); err != nil {
+		t.Fatal(err)
+	}
+	h := newTestHandler()
+	h.SetTerminalManager(mgr)
+	const footer = "\n\n/key esc 中断 · /exit 退出终端模式"
+	const screen = "   名称    数量\n   样品      12\n\n\n  # 标题\n  **原文**\n  | a | b |\n  |---|---|"
+	const secret = "sk-1234567890abcdef123456"
+	cases := []struct{ input, want string }{
+		{screen + "\r\n" + secret, "```\n" + screen + "\nsk-1…3456\n```"},
+		{"  ```go\n\tvalue\n```\n## 原样", "````\n  ```go\n\tvalue\n```\n## 原样\n````"},
+		{"\x00 \n\t", "(当前屏幕为空)"},
+		{"• ### 功能改动\n\n  /ls    选窗\n  /snap  取屏\n\n  ### 测试结果\n\n  项目    结果\n  取屏    通过",
+			"**功能改动**\n\n```\n  /ls    选窗\n  /snap  取屏\n```\n\n**测试结果**\n\n```\n  项目    结果\n  取屏    通过\n```"},
+		{"• ### " + secret + "\n\n  " + secret, "**sk-1…3456**\n\n```\n  sk-1…3456\n```"},
+	}
+	for i, test := range cases {
+		bridge.snapText = test.input
+		h.HandleMessage(ctx, client, makeWeChatTextMsg(int64(i+1), owner, "/snap"))
+		h.waitForIdle()
+		if out := sent.snapshot(); len(out) != i+1 || out[i] != test.want+footer {
+			t.Fatalf("case %d: got %q, want %q", i, out[len(out)-1], test.want+footer)
+		}
+	}
+	bridge.snapText = strings.Repeat("    终端原文     42\n", 1200) + strings.Repeat("字", 6000)
+	h.HandleMessage(ctx, client, makeWeChatTextMsg(int64(len(cases)+1), owner, "/snap"))
+	h.waitForIdle()
+	parts := sent.snapshot()[len(cases):]
+	if len(parts) < 3 {
+		t.Fatalf("expected multiple messages, got %d", len(parts))
+	}
+	var restored strings.Builder
+	for i, part := range parts {
+		if !utf8.ValidString(part) || len(part) > weChatTextSafetyLimitBytes || strings.HasSuffix(part, footer) != (i == len(parts)-1) {
+			t.Fatalf("invalid chunk %d (%d bytes)", i, len(part))
+		}
+		body, ok := strings.CutPrefix(part, fmt.Sprintf("〖%d/%d〗\n\n```\n", i+1, len(parts)))
+		body, closed := strings.CutSuffix(strings.TrimSuffix(body, footer), "\n```")
+		if !ok || !closed {
+			t.Fatalf("unbalanced screen chunk %d", i)
+		}
+		restored.WriteString(body)
+	}
+	if restored.String() != bridge.snapText {
+		t.Fatal("screen changed across message boundaries")
 	}
 }
 

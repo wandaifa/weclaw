@@ -49,11 +49,15 @@ type PendingConfirm struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// Binding records one owner conversation bound to an iTerm2 session.
+// Binding persists an active pane or an idle notice. Idle records always
+// have an empty SessionID and never contain commands or pending replies.
 type Binding struct {
 	BotID          string                `json:"bot_id"`
 	UserID         string                `json:"user_id"`
 	SessionID      string                `json:"session_id"`
+	LastIndex      int                   `json:"last_index,omitempty"`
+	IdleSessionID  string                `json:"idle_session_id,omitempty"`
+	IdleNotified   bool                  `json:"idle_notified,omitempty"`
 	CodexThread    string                `json:"codex_thread,omitempty"`
 	Label          string                `json:"label"`
 	LastActivity   time.Time             `json:"last_activity"`
